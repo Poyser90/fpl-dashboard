@@ -23,6 +23,9 @@ const CONFIG = {
   freeTransfersOverride: null,
   // Same idea for the bank, in £m (e.g. 0.5). null = use the API figure.
   bankOverride: null,
+  // Public data does not show if you have already activated a chip for the next
+  // deadline. Override availability per chip if needed, e.g. { freehit: false }.
+  chipsOverride: null,
 
   // How many gameweeks ahead to look, and how much each one counts.
   // First number = next gameweek. Add or remove numbers to change the horizon.
@@ -89,6 +92,26 @@ const CONFIG = {
     poolDepth: 3,            // candidates kept per position and price level
     alternativesShown: 8,
     defaultView: 'ALL',      // which tab the page opens on: 'ALL', 'GKP', 'DEF', 'MID' or 'FWD'
+  },
+
+  chips: {
+    // Triple Captain soft-recommendation bars (plain expected points for your captain):
+    // single-GW bar applies when no Double Gameweeks are expected before chip expiry;
+    // DGW bar applies when a DGW is scheduled or still expected before expiry.
+    tripleCaptainMinPoints: 7.0,
+    tripleCaptainDgwMinPoints: 11.0,
+    // Hold back a qualifying Triple Captain if a reachable player projects at least this
+    // many more points in a later horizon gameweek before chip expiry.
+    tripleCaptainHorizonMargin: 0.3,
+    // In the second half (GW20-38), domestic cup clashes reliably create DGWs between
+    // GW26 and GW37 even before FPL confirms dates. Hold out for the DGW bar up to this
+    // gameweek in Set 2 (and whenever postponed fixtures with event === null exist).
+    assumeDgwUntilGw: 33,
+    benchBoostMinPoints: 16.0,     // total expected points across your 4 bench players (all >=75% fit)
+    freeHitMinGain: 10.0,          // 1-week XI+captain gain over normal play when future weeks look fine
+    wildcardMinGain: 18.0,         // 5-GW weighted squadValue gain over normal play (scaled near GW38)
+    wildcardMinFuturePerGw: 4.5,   // per-GW gap across GW+1..GW+4 separating Wildcard from Free Hit
+    poolDepth: 4,                  // candidates kept per position and price level for WC/FH builders
   },
 
   odds: {
@@ -720,6 +743,73 @@ function summariseBacktest(records) {
 }
 
 // ----------------------------- PREPARE ---------------------------------------
+const CHIP_KEYS = ['3xc', 'bboost', 'freehit', 'wildcard'];
+const CHIP_NAMES = { '3xc': 'Triple Captain', bboost: 'Bench Boost', freehit: 'Free Hit', wildcard: 'Wildcard' };
+const DEFAULT_CHIP_WINDOWS = [
+  { name: 'wildcard', number: 1, start_event: 2, stop_event: 19 },
+  { name: 'wildcard', number: 1, start_event: 20, stop_event: 38 },
+  { name: 'freehit', number: 1, start_event: 2, stop_event: 19 },
+  { name: 'freehit', number: 1, start_event: 20, stop_event: 38 },
+  { name: 'bboost', number: 1, start_event: 1, stop_event: 19 },
+  { name: 'bboost', number: 1, start_event: 20, stop_event: 38 },
+  { name: '3xc', number: 1, start_event: 1, stop_event: 19 },
+  { name: '3xc', number: 1, start_event: 20, stop_event: 38 },
+];
+
+// Which chips are available for `nextGw` given FPL's two-set chip windows (`boot.chips`),
+// prior usage (`history.chips`), and whether any Double Gameweek is scheduled or still
+// expected before each chip's window expires.
+function chipAvailability(boot, history, fixtures, nextGw, cfg) {
+  const windows = (boot && Array.isArray(boot.chips) && boot.chips.length) ? boot.chips : DEFAULT_CHIP_WINDOWS;
+  const usedRows = (history && history.chips) || [];
+  const gwCounts = {};
+  (fixtures || []).forEach((f) => {
+    if (f.event === null || f.event === undefined) return;
+    const m = (gwCounts[f.event] = gwCounts[f.event] || {});
+    m[f.team_h] = (m[f.team_h] || 0) + 1;
+    m[f.team_a] = (m[f.team_a] || 0) + 1;
+  });
+  const isDgwRound = (gw) => Object.values(gwCounts[gw] || {}).some((c) => c >= 2);
+  const unscheduledFixtures = (fixtures || []).filter((f) => !f.finished && (f.event === null || f.event === undefined)).length;
+  const isDgwThisWeek = isDgwRound(nextGw);
+
+  const out = {};
+  CHIP_KEYS.forEach((key) => {
+    const win = windows.find((c) => c.name === key && nextGw >= c.start_event && nextGw <= c.stop_event);
+    const nextWin = win ? null : windows.filter((c) => c.name === key && c.start_event > nextGw).sort((a, b) => a.start_event - b.start_event)[0];
+    const startEvent = win ? win.start_event : (nextWin ? nextWin.start_event : 1);
+    const stopEvent = win ? win.stop_event : (nextWin ? nextWin.stop_event : 38);
+    let available = false, used = false, usedEvent = null, weeksLeft = null, badge = nextWin ? 'GW' + nextWin.start_event + '+' : 'Unavailable';
+
+    if (win) {
+      const usages = usedRows.filter((u) => u.name === key && u.event >= win.start_event && u.event <= win.stop_event);
+      used = usages.length >= (win.number || 1);
+      usedEvent = used ? usages[usages.length - 1].event : null;
+      weeksLeft = win.stop_event - nextGw + 1;
+      available = !used;
+      badge = used ? 'Used GW' + usedEvent : 'Available';
+    }
+
+    let overridden = false;
+    const ov = cfg.chipsOverride && cfg.chipsOverride[key];
+    if (typeof ov === 'boolean') {
+      available = ov;
+      overridden = true;
+      badge = available ? 'Available' : (usedEvent ? 'Used GW' + usedEvent : 'Unavailable');
+    }
+
+    let hasScheduledDgw = false;
+    for (let g = nextGw; g <= stopEvent; g++) if (isDgwRound(g)) { hasScheduledDgw = true; break; }
+    const dgwExpected = hasScheduledDgw || (stopEvent > 19 && (unscheduledFixtures > 0 || nextGw <= cfg.chips.assumeDgwUntilGw));
+
+    out[key] = {
+      key, name: CHIP_NAMES[key], available, used, usedEvent, startEvent, stopEvent, weeksLeft,
+      badge, overridden, isDgwThisWeek, hasScheduledDgw, unscheduledFixtures, dgwExpected,
+    };
+  });
+  return out;
+}
+
 // Turns the raw API data into the facts the model needs.
 function prepare(base, fetched, oddsRaw, cfg) {
   const { boot, fixtures, entry, history, transfers, picks, current, next } = base;
@@ -744,8 +834,10 @@ function prepare(base, fetched, oddsRaw, cfg) {
 
   const { squadIds, bank, pendingCount } = currentSquad(base, cfg);
   const cap = 1 + ((boot.game_settings && boot.game_settings.max_extra_free_transfers) || 4);
-  const derivedFt = Math.max(0, countFreeTransfers(history.current, history.chips, cap) - pendingCount);
+  const rawFt = countFreeTransfers(history.current, history.chips, cap);
+  const derivedFt = Math.max(0, rawFt - pendingCount);
   const freeTransfers = cfg.freeTransfersOverride !== null ? cfg.freeTransfersOverride : derivedFt;
+  const pendingHit = cfg.freeTransfersOverride !== null ? 0 : Math.max(0, pendingCount - rawFt) * cfg.transfers.hitCost;
 
   const freeHitWeeks = new Set(history.chips.filter((c) => c.name === 'freehit').map((c) => c.event));
   const prices = {};
@@ -758,7 +850,8 @@ function prepare(base, fetched, oddsRaw, cfg) {
 
   const ctx = {
     cfg, data, elements, teams, weeks, fixturesFor, squadIds, bank, freeTransfers, cap, prices,
-    ftOverridden: cfg.freeTransfersOverride !== null, pendingCount,
+    ftOverridden: cfg.freeTransfersOverride !== null, pendingCount, pendingHit,
+    chipStatus: chipAvailability(boot, history, fixtures, next.id, cfg),
     teamInfo: rateTeams(data, cfg, next.id), posAverages: positionAverages(data, cfg, next.id),
     track: summariseBacktest(backtest(data, cfg, rounds)),
     entry, current, next, freeHitReverted: base.freeHitReverted,
@@ -948,6 +1041,614 @@ function explainMove(ctx, move, newSquad) {
   return why;
 }
 
+// ----------------------------- CHIPS -----------------------------------------
+// Effective selling-price budget for Wildcard and Free Hit: keeping a player
+// you already own costs his selling price rather than his current market price.
+function chipBudget(ctx) {
+  const owned = new Set(ctx.squadIds);
+  const total = ctx.bank + sum(ctx.squadIds.map((id) => (ctx.prices[id] ? ctx.prices[id].sell : ctx.elements.get(id).now_cost)));
+  const cost = (p) => (owned.has(p.id) && ctx.prices[p.id] ? ctx.prices[p.id].sell : p.cost);
+  return { owned, total, cost };
+}
+
+function efficientPoolBy(players, depth, scoreFn, costFn) {
+  const pool = { GKP: [], DEF: [], MID: [], FWD: [] };
+  players.slice().sort((a, b) => scoreFn(b) - scoreFn(a) || costFn(a) - costFn(b)).forEach((p) => {
+    if (pool[p.pos].filter((k) => costFn(k) <= costFn(p)).length < depth) pool[p.pos].push(p);
+  });
+  return pool;
+}
+
+// Allocation-light equivalent of squadValue() used inside the Wildcard search loop.
+function fastSquadValue(ctx, squad) {
+  const b = ctx.cfg.bench;
+  const gks = [], defs = [], mids = [], fwds = [];
+  for (let i = 0; i < 15; i++) {
+    const p = squad[i];
+    if (p.pos === 'GKP') gks.push(p);
+    else if (p.pos === 'DEF') defs.push(p);
+    else if (p.pos === 'MID') mids.push(p);
+    else fwds.push(p);
+  }
+  const byW = (arr, k) => arr.sort((x, y) => y.x[k] - x.x[k]);
+  let value = 0;
+  for (let i = 0; i < ctx.weeks.length; i++) {
+    const g0 = gks[0].x[i], g1 = gks[1].x[i];
+    const gkTop = g0 >= g1 ? g0 : g1, gkBot = g0 >= g1 ? g1 : g0;
+    byW(defs, i); byW(mids, i); byW(fwds, i);
+    const d0 = defs[0].x[i], d1 = d0 + defs[1].x[i], d2 = d1 + defs[2].x[i], d3 = d2 + defs[3].x[i], d4 = d3 + defs[4].x[i];
+    const m0 = mids[0].x[i], m1 = m0 + mids[1].x[i], m2 = m1 + mids[2].x[i], m3 = m2 + mids[3].x[i], m4 = m3 + mids[4].x[i];
+    const f0 = fwds[0].x[i], f1 = f0 + fwds[1].x[i], f2 = f1 + fwds[2].x[i];
+    const dP = [0, d0, d1, d2, d3, d4], mP = [0, m0, m1, m2, m3, m4], fP = [0, f0, f1, f2];
+    let bestTotal = -1e9, bestBenchOut = 0;
+    for (let d = 3; d <= 5; d++) for (let m = 2; m <= 5; m++) {
+      const f = 10 - d - m;
+      if (f < 1 || f > 3) continue;
+      const tot = gkTop + dP[d] + mP[m] + fP[f];
+      if (tot > bestTotal) {
+        bestTotal = tot;
+        bestBenchOut = (d4 - dP[d]) + (m4 - mP[m]) + (f2 - fP[f]);
+      }
+    }
+    const cap = Math.max(gkTop, d0, m0, f0);
+    value += ctx.weeks[i].weight * (bestTotal + cap + gkBot * b.keeperWeight + bestBenchOut * b.outfieldWeight);
+  }
+  return value;
+}
+
+function weekSquadValue(ctx, squad, i) {
+  const b = ctx.cfg.bench;
+  const team = bestEleven(squad, i);
+  const cap = Math.max(...team.xi.map((p) => p.x[i]));
+  const bench = sum(team.bench.map((p) => p.x[i] * (p.pos === 'GKP' ? b.keeperWeight : b.outfieldWeight)));
+  return team.total + cap + bench;
+}
+
+// One-week Free Hit optimizer: maximises GW+0 XI + captain points across all legal
+// formations, ignoring bench quality rules (filling the bench with cheapest legal
+// players, then spending only leftover cash on bench upgrades).
+function buildFreeHitSquad(ctx, squad, candidates) {
+  const { owned, total: totalBudget, cost: effCost } = chipBudget(ctx);
+  const allBuyable = squad.filter((p) => buyable(ctx, p)).concat(candidates);
+  const buyByPos = { GKP: [], DEF: [], MID: [], FWD: [] };
+  allBuyable.forEach((p) => buyByPos[p.pos].push(p));
+  if (buyByPos.GKP.length < 1 || buyByPos.DEF.length < 3 || buyByPos.MID.length < 2 || buyByPos.FWD.length < 1) return null;
+
+  const projMap = new Map(squad.concat(candidates).map((p) => [p.id, p]));
+  const cheapPool = { GKP: [], DEF: [], MID: [], FWD: [] };
+  [...ctx.elements.values()].filter((e) => e.status !== 'u').forEach((e) => {
+    const pos = POS[e.element_type];
+    let p = projMap.get(e.id);
+    if (!p && ctx.data.histories[e.id]) p = project(ctx, e);
+    if (!p) {
+      p = {
+        id: e.id, name: e.web_name, team: e.team, club: ctx.teams.get(e.team).short_name, pos,
+        cost: e.now_cost, status: e.status, news: e.news || '', penalties: e.penalties_order,
+        rates: { matches: 0, hasLastSeason: false, p60: 0, pShort: 0, pPlay: 0, mins90: 0, xg90: 0, xa90: 0, saves90: 0, dcRate: 0, bonus60: 0, yellowRate: 0 },
+        avail: availability(e), fixtures: ctx.weeks.map((w) => ({ gw: w.gw, list: [], x: 0 })),
+        nextParts: {}, scorerOdds: null, x: ctx.weeks.map(() => 0), xNext: 0, xHorizon: 0,
+      };
+    }
+    cheapPool[pos].push(p);
+  });
+  Object.values(cheapPool).forEach((arr) => arr.sort((a, b) => effCost(a) - effCost(b) || b.avail - a.avail || b.xNext - a.xNext));
+
+  const nextPool = efficientPoolBy(
+    allBuyable,
+    Math.max(6, ctx.cfg.chips.poolDepth + 2),
+    (p) => p.xNext + 1e-4 * captainScore(p, ctx.cfg),
+    effCost
+  );
+  squad.filter((p) => buyable(ctx, p)).forEach((p) => {
+    if (!nextPool[p.pos].includes(p)) nextPool[p.pos].push(p);
+  });
+
+  function fillBench(xi, remBudget, upgrade) {
+    const counts = { GKP: 2, DEF: 5, MID: 5, FWD: 3 };
+    xi.forEach((p) => { counts[p.pos]--; });
+    const used = new Set(xi.map((p) => p.id));
+    const clubs = clubCounts(xi);
+    const bench = [];
+    for (const pos of ['GKP', 'DEF', 'MID', 'FWD']) {
+      for (const p of cheapPool[pos]) {
+        if (bench.filter((x) => x.pos === pos).length >= counts[pos]) break;
+        if (used.has(p.id) || (clubs[p.team] || 0) >= ctx.teamLimit) continue;
+        bench.push(p);
+        used.add(p.id);
+        clubs[p.team] = (clubs[p.team] || 0) + 1;
+      }
+      if (bench.filter((x) => x.pos === pos).length < counts[pos]) return null;
+    }
+    let cost = sum(bench.map(effCost));
+    if (cost > remBudget) return null;
+    if (!upgrade) return { bench, benchCost: cost };
+
+    let improved = true;
+    while (improved) {
+      improved = false;
+      for (let i = 0; i < bench.length; i++) {
+        const cur = bench[i];
+        const w = cur.pos === 'GKP' ? 0.05 : 1;
+        let best = null;
+        for (const cand of nextPool[cur.pos]) {
+          if (used.has(cand.id)) continue;
+          const nc = cost - effCost(cur) + effCost(cand);
+          if (nc > remBudget) continue;
+          if (cand.team !== cur.team && (clubs[cand.team] || 0) >= ctx.teamLimit) continue;
+          const gain = (cand.xNext - cur.xNext) * w;
+          if (cand.xNext > cur.xNext + 1e-6 && (!best || gain > best.gain)) best = { cand, nc, gain };
+        }
+        if (best) {
+          used.delete(cur.id);
+          used.add(best.cand.id);
+          clubs[cur.team]--;
+          clubs[best.cand.team] = (clubs[best.cand.team] || 0) + 1;
+          bench[i] = best.cand;
+          cost = best.nc;
+          improved = true;
+        }
+      }
+    }
+    return { bench, benchCost: cost };
+  }
+
+  const scoreXI = (arr) => {
+    let total = 0, maxX = -1, maxCap = -1, notOwned = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const p = arr[i];
+      total += p.xNext;
+      if (p.xNext > maxX) maxX = p.xNext;
+      const cs = captainScore(p, ctx.cfg);
+      if (cs > maxCap) maxCap = cs;
+      if (!owned.has(p.id)) notOwned++;
+    }
+    return total + maxX + 1e-5 * maxCap - 1e-7 * notOwned;
+  };
+
+  function climbXI(seedXi) {
+    const xi = seedXi.slice();
+    const used = new Set(xi.map((p) => p.id));
+    const clubs = clubCounts(xi);
+    let xiCost = sum(xi.map(effCost));
+    if (!fillBench(xi, totalBudget - xiCost, false)) return null;
+    let curSc = scoreXI(xi), improved = true, steps = 0;
+    while (improved && steps < 40) {
+      improved = false; steps++;
+      let b1 = null;
+      for (let i = 0; i < 11; i++) {
+        const out = xi[i];
+        for (const inn of nextPool[out.pos]) {
+          if (used.has(inn.id)) continue;
+          if (inn.team !== out.team && (clubs[inn.team] || 0) >= ctx.teamLimit) continue;
+          const cand = xi.slice(); cand[i] = inn;
+          const sc = scoreXI(cand);
+          if (sc <= curSc + 1e-6 || (b1 && sc <= b1.sc)) continue;
+          const nc = xiCost - effCost(out) + effCost(inn);
+          if (!fillBench(cand, totalBudget - nc, false)) continue;
+          b1 = { i, out, inn, nc, sc };
+        }
+      }
+      if (b1) {
+        used.delete(b1.out.id); used.add(b1.inn.id);
+        clubs[b1.out.team]--; clubs[b1.inn.team] = (clubs[b1.inn.team] || 0) + 1;
+        xi[b1.i] = b1.inn; xiCost = b1.nc; curSc = b1.sc; improved = true;
+        continue;
+      }
+      let b2 = null;
+      for (let i = 0; i < 11; i++) for (let j = i + 1; j < 11; j++) {
+        const o1 = xi[i], o2 = xi[j];
+        for (const i1 of nextPool[o1.pos]) {
+          if (used.has(i1.id)) continue;
+          for (const i2 of nextPool[o2.pos]) {
+            if (i1.id === i2.id || used.has(i2.id)) continue;
+            const cand = xi.slice(); cand[i] = i1; cand[j] = i2;
+            const sc = scoreXI(cand);
+            if (sc <= curSc + 1e-6 || (b2 && sc <= b2.sc)) continue;
+            clubs[o1.team]--; clubs[o2.team]--;
+            const ok = (clubs[i1.team] || 0) + 1 <= ctx.teamLimit && (clubs[i2.team] || 0) + (i1.team === i2.team ? 2 : 1) <= ctx.teamLimit;
+            clubs[o1.team]++; clubs[o2.team]++;
+            if (!ok) continue;
+            const nc = xiCost - effCost(o1) - effCost(o2) + effCost(i1) + effCost(i2);
+            if (!fillBench(cand, totalBudget - nc, false)) continue;
+            b2 = { i, j, o1, o2, i1, i2, nc, sc };
+          }
+        }
+      }
+      if (b2) {
+        used.delete(b2.o1.id); used.delete(b2.o2.id); used.add(b2.i1.id); used.add(b2.i2.id);
+        clubs[b2.o1.team]--; clubs[b2.o2.team]--;
+        clubs[b2.i1.team] = (clubs[b2.i1.team] || 0) + 1;
+        clubs[b2.i2.team] = (clubs[b2.i2.team] || 0) + 1;
+        xi[b2.i] = b2.i1; xi[b2.j] = b2.i2; xiCost = b2.nc; curSc = b2.sc; improved = true;
+      }
+    }
+    return { xi, xiCost, sc: curSc };
+  }
+
+  let best = null;
+  for (let d = 3; d <= 5; d++) for (let m = 2; m <= 5; m++) {
+    const f = 10 - d - m;
+    if (f < 1 || f > 3) continue;
+    const slots = ['GKP', ...Array(d).fill('DEF'), ...Array(m).fill('MID'), ...Array(f).fill('FWD')];
+    const seed1 = [], used1 = new Set(), clubs1 = {};
+    let ok1 = true;
+    for (const pos of slots) {
+      const p = buyByPos[pos].slice().sort((a, b) => effCost(a) - effCost(b) || b.xNext - a.xNext)
+        .find((x) => !used1.has(x.id) && (clubs1[x.team] || 0) < ctx.teamLimit);
+      if (!p) { ok1 = false; break; }
+      seed1.push(p); used1.add(p.id); clubs1[p.team] = (clubs1[p.team] || 0) + 1;
+    }
+    if (ok1) {
+      const r1 = climbXI(seed1);
+      if (r1 && (!best || r1.sc > best.sc)) best = r1;
+    }
+
+    const sqBy = { GKP: [], DEF: [], MID: [], FWD: [] };
+    squad.filter((p) => buyable(ctx, p)).sort((a, b) => b.xNext - a.xNext).forEach((p) => sqBy[p.pos].push(p));
+    if (sqBy.GKP.length >= 1 && sqBy.DEF.length >= d && sqBy.MID.length >= m && sqBy.FWD.length >= f) {
+      const seed2 = [sqBy.GKP[0], ...sqBy.DEF.slice(0, d), ...sqBy.MID.slice(0, m), ...sqBy.FWD.slice(0, f)];
+      const r2 = climbXI(seed2);
+      if (r2 && (!best || r2.sc > best.sc)) best = r2;
+    }
+  }
+  if (!best) return null;
+
+  const fb = fillBench(best.xi, totalBudget - best.xiCost, true);
+  if (!fb) return null;
+  const gkSub = fb.bench.find((p) => p.pos === 'GKP');
+  const bench = [gkSub, ...fb.bench.filter((p) => p !== gkSub).sort((a, b) => b.xNext - a.xNext)].filter(Boolean);
+  const fhSquad = [...best.xi, ...bench];
+  const order = best.xi.slice().sort((a, b) => captainScore(b, ctx.cfg) - captainScore(a, ctx.cfg) || b.xNext - a.xNext);
+  const xiTotal = sum(best.xi.map((p) => p.xNext));
+  const gw0Total = xiTotal + Math.max(...best.xi.map((p) => p.xNext));
+  const left = totalBudget - best.xiCost - fb.benchCost;
+  const fhIds = new Set(fhSquad.map((p) => p.id));
+
+  return {
+    squad: fhSquad, xi: best.xi, bench, team: { xi: best.xi, bench, total: xiTotal },
+    captain: order[0], vice: order[1], captainOptions: order.slice(0, 4),
+    gw0Total, left,
+    kept: fhSquad.filter((p) => owned.has(p.id)),
+    ins: fhSquad.filter((p) => !owned.has(p.id)),
+    outs: squad.filter((p) => !fhIds.has(p.id)),
+  };
+}
+
+// Five-week Wildcard optimizer: builds the 15-man squad maximising full-horizon
+// squadValue (starters + captain + bench weights, all 15 regular starters).
+function buildWildcardSquad(ctx, squad, candidates) {
+  const { owned, total: totalBudget, cost: effCost } = chipBudget(ctx);
+  const allBuyable = squad.filter((p) => buyable(ctx, p)).concat(candidates);
+  const byPos = { GKP: [], DEF: [], MID: [], FWD: [] };
+  allBuyable.forEach((p) => byPos[p.pos].push(p));
+  if (byPos.GKP.length < 2 || byPos.DEF.length < 5 || byPos.MID.length < 5 || byPos.FWD.length < 3) return null;
+
+  const wcPairPool = efficientPoolBy(allBuyable, ctx.cfg.chips.poolDepth, (p) => p.xHorizon, effCost);
+  squad.filter((p) => buyable(ctx, p)).forEach((p) => {
+    if (!wcPairPool[p.pos].includes(p)) wcPairPool[p.pos].push(p);
+  });
+
+  const scoreSquad = (sq) => {
+    let own = 0;
+    for (let i = 0; i < 15; i++) if (owned.has(sq[i].id)) own++;
+    return fastSquadValue(ctx, sq) + 1e-7 * own;
+  };
+
+  function climbSquad(seed) {
+    const cur = seed.slice();
+    let curCost = sum(cur.map(effCost));
+    if (curCost > totalBudget) return null;
+    const inSq = new Set(cur.map((p) => p.id));
+    const clubs = clubCounts(cur);
+    let curScore = scoreSquad(cur), improved = true, steps = 0;
+    while (improved && steps < 50) {
+      improved = false; steps++;
+      let b1 = null;
+      for (let i = 0; i < 15; i++) {
+        const out = cur[i];
+        for (const inn of byPos[out.pos]) {
+          if (inSq.has(inn.id)) continue;
+          const nc = curCost - effCost(out) + effCost(inn);
+          if (nc > totalBudget || (inn.team !== out.team && (clubs[inn.team] || 0) >= ctx.teamLimit)) continue;
+          const cand = cur.slice(); cand[i] = inn;
+          const sc = scoreSquad(cand);
+          if (sc > curScore + 1e-6 && (!b1 || sc > b1.sc)) b1 = { i, out, inn, nc, sc };
+        }
+      }
+      if (b1) {
+        inSq.delete(b1.out.id); inSq.add(b1.inn.id);
+        clubs[b1.out.team]--; clubs[b1.inn.team] = (clubs[b1.inn.team] || 0) + 1;
+        cur[b1.i] = b1.inn; curCost = b1.nc; curScore = b1.sc; improved = true;
+        continue;
+      }
+      let b2 = null;
+      for (let i = 0; i < 15; i++) for (let j = i + 1; j < 15; j++) {
+        const o1 = cur[i], o2 = cur[j];
+        for (const i1 of wcPairPool[o1.pos]) {
+          if (inSq.has(i1.id)) continue;
+          for (const i2 of wcPairPool[o2.pos]) {
+            if (i1.id === i2.id || inSq.has(i2.id)) continue;
+            const nc = curCost - effCost(o1) - effCost(o2) + effCost(i1) + effCost(i2);
+            if (nc > totalBudget) continue;
+            clubs[o1.team]--; clubs[o2.team]--;
+            const ok = (clubs[i1.team] || 0) + 1 <= ctx.teamLimit && (clubs[i2.team] || 0) + (i1.team === i2.team ? 2 : 1) <= ctx.teamLimit;
+            clubs[o1.team]++; clubs[o2.team]++;
+            if (!ok) continue;
+            const cand = cur.slice(); cand[i] = i1; cand[j] = i2;
+            const sc = scoreSquad(cand);
+            if (sc > curScore + 1e-6 && (!b2 || sc > b2.sc)) b2 = { i, j, o1, o2, i1, i2, nc, sc };
+          }
+        }
+      }
+      if (b2) {
+        inSq.delete(b2.o1.id); inSq.delete(b2.o2.id); inSq.add(b2.i1.id); inSq.add(b2.i2.id);
+        clubs[b2.o1.team]--; clubs[b2.o2.team]--;
+        clubs[b2.i1.team] = (clubs[b2.i1.team] || 0) + 1;
+        clubs[b2.i2.team] = (clubs[b2.i2.team] || 0) + 1;
+        cur[b2.i] = b2.i1; cur[b2.j] = b2.i2; curCost = b2.nc; curScore = b2.sc; improved = true;
+      }
+    }
+    return { squad: cur, cost: curCost, score: curScore };
+  }
+
+  const NEED = { GKP: 2, DEF: 5, MID: 5, FWD: 3 };
+  const seed1 = [], used1 = new Set(), clubs1 = {};
+  for (const pos of ['GKP', 'DEF', 'MID', 'FWD']) {
+    for (const p of byPos[pos].slice().sort((a, b) => effCost(a) - effCost(b) || b.xHorizon - a.xHorizon)) {
+      if (seed1.filter((x) => x.pos === pos).length >= NEED[pos]) break;
+      if (used1.has(p.id) || (clubs1[p.team] || 0) >= ctx.teamLimit) continue;
+      seed1.push(p); used1.add(p.id); clubs1[p.team] = (clubs1[p.team] || 0) + 1;
+    }
+  }
+  let best = seed1.length === 15 ? climbSquad(seed1) : null;
+
+  // Seed 2: repair current squad by replacing non-buyable players, then climb from there.
+  const seed2 = squad.filter((p) => buyable(ctx, p));
+  const used2 = new Set(seed2.map((p) => p.id));
+  const clubs2 = clubCounts(seed2);
+  for (const pos of ['GKP', 'DEF', 'MID', 'FWD']) {
+    for (const p of byPos[pos].slice().sort((a, b) => effCost(a) - effCost(b) || b.xHorizon - a.xHorizon)) {
+      if (seed2.filter((x) => x.pos === pos).length >= NEED[pos]) break;
+      if (used2.has(p.id) || (clubs2[p.team] || 0) >= ctx.teamLimit) continue;
+      seed2.push(p); used2.add(p.id); clubs2[p.team] = (clubs2[p.team] || 0) + 1;
+    }
+  }
+  if (seed2.length === 15) {
+    const r2 = climbSquad(seed2);
+    if (r2 && (!best || r2.score > best.score)) best = r2;
+  }
+  if (!best) return null;
+
+  const wcSquad = best.squad;
+  const team = bestEleven(wcSquad, 0);
+  const order = team.xi.slice().sort((a, b) => captainScore(b, ctx.cfg) - captainScore(a, ctx.cfg) || b.xNext - a.xNext);
+  const gkSub = team.bench.find((p) => p.pos === 'GKP');
+  const bench = [gkSub, ...team.bench.filter((p) => p !== gkSub)].filter(Boolean);
+  const horizonVal = squadValue(ctx, wcSquad);
+  const left = totalBudget - best.cost;
+  const wcIds = new Set(wcSquad.map((p) => p.id));
+  const byWeek = ctx.weeks.map((w, i) => ({ gw: w.gw, weight: w.weight, val: weekSquadValue(ctx, wcSquad, i) }));
+
+  return {
+    squad: wcSquad, team, bench, captain: order[0], vice: order[1], captainOptions: order.slice(0, 4),
+    horizonVal, left, byWeek,
+    kept: wcSquad.filter((p) => owned.has(p.id)),
+    ins: wcSquad.filter((p) => !owned.has(p.id)),
+    outs: squad.filter((p) => !wcIds.has(p.id)),
+  };
+}
+
+function evaluateTripleCaptain(ctx, normalSquad, candidates, foundSingles, status) {
+  const cfg = ctx.cfg;
+  const team = bestEleven(normalSquad, 0);
+  const order = team.xi.slice().sort((a, b) => captainScore(b, cfg) - captainScore(a, cfg) || b.xNext - a.xNext);
+  const captain = order[0], vice = order[1];
+  const bar = status.dgwExpected ? cfg.chips.tripleCaptainDgwMinPoints : cfg.chips.tripleCaptainMinPoints;
+  const freeBuy = (foundSingles || []).filter((m) => m.moves[0].inn.xNext >= captain.xNext + 0.4 && m.playerGain >= cfg.transfers.minPlayerGain)
+    .filter((m) => ctx.freeTransfers >= 1)
+    .sort((a, b) => b.moves[0].inn.xNext - a.moves[0].inn.xNext)[0];
+  const transferTarget = freeBuy ? freeBuy.moves[0] : null;
+
+  const normalSet = new Set(normalSquad.map((p) => p.id));
+  const sellOf = (p) => (ctx.prices[p.id] ? ctx.prices[p.id].sell : p.cost);
+  const allPlayers = normalSquad.concat(candidates || []);
+  const maxSell1 = {}, minBuyCost = {};
+  ['GKP', 'DEF', 'MID', 'FWD'].forEach((pos) => {
+    const ownedInPos = normalSquad.filter((p) => p.pos === pos);
+    maxSell1[pos] = ownedInPos.length ? Math.max(...ownedInPos.map(sellOf)) : 0;
+    const allInPos = allPlayers.filter((p) => p.pos === pos);
+    minBuyCost[pos] = allInPos.length ? Math.min(...allInPos.map((p) => p.cost)) : 0;
+  });
+  const maxExtraDowngrade = Math.max(0, ...normalSquad.map((p) => sellOf(p) - (minBuyCost[p.pos] || p.cost)));
+
+  let bestFuture = null;
+  for (let i = 1; i < ctx.weeks.length; i++) {
+    const gw = ctx.weeks[i].gw;
+    if (gw > status.stopEvent) continue;
+    const ftByThen = Math.min(ctx.cap, ctx.freeTransfers + i);
+    const extra = ftByThen >= 2 ? maxExtraDowngrade : 0;
+    for (let k = 0; k < allPlayers.length; k++) {
+      const p = allPlayers[k];
+      const inSquad = normalSet.has(p.id);
+      const reachable = inSquad || (ftByThen >= 1 && p.cost <= ctx.bank + (maxSell1[p.pos] || 0) + extra);
+      if (!reachable) continue;
+      const pts = p.x[i] || 0;
+      if (!bestFuture || pts > bestFuture.points) {
+        const opp = (p.fixtures[i] && p.fixtures[i].list.map((x) => x.opp + ' (' + (x.home ? 'H' : 'A') + ')').join(', ')) || 'Blank';
+        bestFuture = { player: p, gw, points: pts, opp, inSquad };
+      }
+    }
+  }
+
+  const clearsBar = captain.xNext >= bar;
+  const margin = cfg.chips.tripleCaptainHorizonMargin || 0;
+  const heldBackBy = (clearsBar && bestFuture && bestFuture.points >= captain.xNext + margin) ? bestFuture : null;
+
+  return {
+    captain, vice, options: order.slice(0, 4),
+    gain: captain.xNext, tripled: captain.xNext * 3, bar, clearsBar, bestFuture, heldBackBy,
+    dgwExpected: status.dgwExpected, hasScheduledDgw: status.hasScheduledDgw, isDgwThisWeek: status.isDgwThisWeek,
+    qualifies: status.available && clearsBar && !heldBackBy,
+    transferTarget,
+  };
+}
+
+function evaluateBenchBoost(ctx, squad, normalSquad, pool, normalGw0All15, status) {
+  const cfg = ctx.cfg;
+  const team = bestEleven(normalSquad, 0);
+  const gkSub = team.bench.find((p) => p.pos === 'GKP');
+  const bench = [gkSub, ...team.bench.filter((p) => p !== gkSub)].filter(Boolean);
+  const gain = sum(bench.map((p) => p.xNext));
+  const total15 = sum(normalSquad.map((p) => p.xNext)) + Math.max(...team.xi.map((p) => p.xNext));
+  const allFit = bench.length === 4 && bench.every((p) => p.avail >= 0.75);
+
+  let bestMove = null;
+  if (ctx.freeTransfers >= 1) {
+    squad.forEach((out) => pool[out.pos].forEach((inn) => {
+      const left = ctx.bank + ctx.prices[out.id].sell - inn.cost;
+      if (left < 0) return;
+      const newSq = squad.map((p) => (p === out ? inn : p));
+      if (!Object.values(clubCounts(newSq)).every((n) => n <= ctx.teamLimit)) return;
+      const newTeam = bestEleven(newSq, 0);
+      const newAll15 = sum(newSq.map((p) => p.xNext)) + Math.max(...newTeam.xi.map((p) => p.xNext)) - ctx.pendingHit;
+      const gain15 = newAll15 - normalGw0All15;
+      if (gain15 >= 1.0 && (!bestMove || gain15 > bestMove.gain15)) {
+        bestMove = { out, inn, gain15, newBenchGain: sum(newTeam.bench.map((p) => p.xNext)), newTotal15: newAll15, left };
+      }
+    }));
+  }
+
+  return {
+    bench, gain, total15, allFit,
+    bar: cfg.chips.benchBoostMinPoints,
+    qualifies: status.available && allFit && gain >= cfg.chips.benchBoostMinPoints,
+    bestMove,
+  };
+}
+
+function applyPlanMoves(squad, plan) {
+  if (!plan) return squad;
+  const map = new Map(plan.moves.map((m) => [m.out.id, m.inn]));
+  return squad.map((p) => map.get(p.id) || p);
+}
+
+function analyseChips(ctx, squad, candidates, pool, found, viewsAll) {
+  const cfg = ctx.cfg, status = ctx.chipStatus;
+  const activePlan = viewsAll.pick === 'two' ? viewsAll.two : viewsAll.pick === 'one' ? viewsAll.one : null;
+  const normalSquad = applyPlanMoves(squad, activePlan);
+  const normalHit = (activePlan ? activePlan.hit : 0) + ctx.pendingHit;
+
+  const normTeam0 = bestEleven(normalSquad, 0);
+  const normalGw0 = normTeam0.total + Math.max(...normTeam0.xi.map((p) => p.x[0])) - normalHit;
+  const normalGw0All15 = sum(normalSquad.map((p) => p.x[0])) + Math.max(...normTeam0.xi.map((p) => p.x[0])) - normalHit;
+  const normalVal5 = squadValue(ctx, normalSquad) - normalHit;
+  const normalByWeek = ctx.weeks.map((w, i) => ({ gw: w.gw, weight: w.weight, val: weekSquadValue(ctx, normalSquad, i) }));
+
+  const tc = evaluateTripleCaptain(ctx, normalSquad, candidates, found.singles, status['3xc']);
+  const bb = evaluateBenchBoost(ctx, squad, normalSquad, pool, normalGw0All15, status.bboost);
+  const fh = status.freehit.available ? buildFreeHitSquad(ctx, squad, candidates) : null;
+  const wc = (status.wildcard.available || status.freehit.available) ? buildWildcardSquad(ctx, squad, candidates) : null;
+
+  const fhGain = fh ? fh.gw0Total - normalGw0 : 0;
+  const wcGain = wc ? wc.horizonVal - normalVal5 : 0;
+  let futureGap = 0, futureWeights = 0;
+  if (wc && ctx.weeks.length > 1) {
+    for (let i = 1; i < ctx.weeks.length; i++) {
+      futureGap += ctx.weeks[i].weight * (wc.byWeek[i].val - normalByWeek[i].val);
+      futureWeights += ctx.weeks[i].weight;
+    }
+  }
+  const wcFuturePerGw = futureWeights > 0 ? futureGap / futureWeights : 0;
+  const fullW = sum(cfg.horizonWeights), curW = sum(ctx.weeks.map((w) => w.weight));
+  const wcBar = cfg.chips.wildcardMinGain * (fullW > 0 ? curW / fullW : 1);
+
+  const wcQualifies = !!wc && status.wildcard.available && wcGain >= wcBar && (ctx.weeks.length === 1 || wcFuturePerGw >= cfg.chips.wildcardMinFuturePerGw);
+  const fhFutureRough = wcFuturePerGw >= cfg.chips.wildcardMinFuturePerGw;
+  const fhQualifies = !!fh && status.freehit.available && fhGain >= cfg.chips.freeHitMinGain && !wcQualifies && (!status.wildcard.available || !fhFutureRough);
+  const tcQualifies = tc.qualifies;
+  const bbQualifies = bb.qualifies;
+
+  const qualifying = [];
+  if (wcQualifies) qualifying.push('wildcard');
+  if (fhQualifies) qualifying.push('freehit');
+  if (tcQualifies) qualifying.push('3xc');
+  if (bbQualifies) qualifying.push('bboost');
+
+  let recommended = null, forcedByExpiry = false;
+  if (wcQualifies) recommended = 'wildcard';
+  else if (fhQualifies) recommended = 'freehit';
+  else if (tcQualifies && bbQualifies) recommended = (tc.gain - tc.bar) >= (bb.gain - bb.bar) ? '3xc' : 'bboost';
+  else if (tcQualifies) recommended = '3xc';
+  else if (bbQualifies) recommended = 'bboost';
+
+  const availableWithWindow = CHIP_KEYS.map((k) => status[k]).filter((s) => s.available && s.weeksLeft !== null);
+  let expiryNote = '';
+  if (availableWithWindow.length) {
+    const minStop = Math.min(...availableWithWindow.map((s) => s.stopEvent));
+    const expiring = availableWithWindow.filter((s) => s.stopEvent === minStop);
+    const weeksLeft = expiring[0].weeksLeft;
+    const setName = minStop <= 19 ? 'Set 1' : 'Set 2';
+    const gainFor = { '3xc': tc.gain, bboost: bb.gain, freehit: fhGain, wildcard: wcGain };
+    if (!recommended && expiring.length >= weeksLeft) {
+      const bestExp = expiring.slice().sort((a, b) => gainFor[b.key] - gainFor[a.key]).find((s) => gainFor[s.key] > 0);
+      if (bestExp) { recommended = bestExp.key; forcedByExpiry = true; }
+    }
+    if (forcedByExpiry) {
+      expiryNote = 'Use it or lose it: ' + expiring.length + ' ' + setName + ' chip' + (expiring.length > 1 ? 's' : '') + ' left with ' + weeksLeft + ' GW' + (weeksLeft === 1 ? '' : 's') + ' before GW' + minStop + ' expiry.';
+    } else if (weeksLeft <= expiring.length + 2) {
+      expiryNote = expiring.length + ' ' + setName + ' chip' + (expiring.length > 1 ? 's' : '') + ' expire after GW' + minStop + ' (' + weeksLeft + ' GW' + (weeksLeft === 1 ? '' : 's') + ' left).';
+    }
+  }
+
+  const others = qualifying.filter((k) => k !== recommended).map((k) => CHIP_NAMES[k]);
+  let headline, verdict;
+  if (recommended === '3xc') {
+    headline = 'Play Triple Captain on ' + tc.captain.name;
+    verdict = (forcedByExpiry ? 'Window expiry forces a chip play and Triple Captain offers the best upside: ' : '') +
+      tc.captain.name + ' projects ' + r1(tc.gain) + ' pts (' + r1(tc.tripled) + ' tripled), clearing the ' + r1(tc.bar) + '-pt ' +
+      (tc.dgwExpected ? 'DGW' : 'single-GW') + ' bar.';
+  } else if (recommended === 'bboost') {
+    headline = 'Play Bench Boost';
+    verdict = (forcedByExpiry ? 'Window expiry forces a chip play and Bench Boost adds +' + r1(bb.gain) + ' pts.' :
+      'Your four bench players project +' + r1(bb.gain) + ' pts (clearing +' + r1(bb.bar) + '), lifting your 15-man projection to ' + r1(bb.total15) + ' pts.');
+  } else if (recommended === 'freehit') {
+    headline = 'Play Free Hit';
+    verdict = (forcedByExpiry ? 'Window expiry forces a chip play: ' : '') +
+      'A 1-week Free Hit gains +' + r1(fhGain) + ' pts in GW' + ctx.next.id + ' (' + r1(fh.gw0Total) + ' vs ' + r1(normalGw0) + ' normal play)' +
+      (fhFutureRough ? ' — future weeks also trail Wildcard by ' + r1(wcFuturePerGw) + ' pts/GW, though Wildcard is already used.' : ', while your normal squad looks fine thereafter (' + r1(wcFuturePerGw) + ' pts/GW future gap).');
+  } else if (recommended === 'wildcard') {
+    headline = 'Play Wildcard';
+    verdict = (forcedByExpiry ? 'Window expiry forces a chip play: ' : '') +
+      'A Wildcard gains +' + r1(wcGain) + ' weighted pts over the next ' + ctx.weeks.length + ' GWs (+' + r1(wcFuturePerGw) + ' pts/GW across future weeks), clearing the +' + r1(wcBar) + ' bar.';
+  } else {
+    headline = 'Hold your chips this week';
+    const parts = [];
+    if (status['3xc'].available) {
+      parts.push(tc.heldBackBy
+        ? 'Triple Captain: ' + tc.captain.name + ' clears the ' + r1(tc.bar) + ' bar (' + r1(tc.gain) + '), but ' + tc.heldBackBy.player.name + ' projects ' + r1(tc.heldBackBy.points) + ' in GW' + tc.heldBackBy.gw + ' (' + tc.heldBackBy.opp + '), so holding for that'
+        : 'Triple Captain: ' + tc.captain.name + ' projects ' + r1(tc.gain) + ' (bar ' + r1(tc.bar) + (tc.dgwExpected ? ' while waiting for a DGW' : '') + ')');
+    }
+    if (status.bboost.available) parts.push('Bench Boost: +' + r1(bb.gain) + (bb.allFit ? '' : ' with doubts') + ' (bar +' + r1(bb.bar) + ')');
+    if (status.freehit.available) parts.push('Free Hit: ' + signed(fhGain) + ' in GW' + ctx.next.id + ' (bar +' + r1(cfg.chips.freeHitMinGain) + ')');
+    if (status.wildcard.available) parts.push('Wildcard: ' + signed(wcGain) + ' over ' + ctx.weeks.length + ' GWs (bar +' + r1(wcBar) + ')');
+    const lead = tc.heldBackBy ? 'Chip breakdown: ' : 'No available chip clears its threshold: ';
+    verdict = parts.length
+      ? lead + parts.join('; ') + '.'
+      : 'All ' + (ctx.next.id <= 19 ? 'Set 1' : 'Set 2') + ' chips have been used' + (ctx.next.id <= 19 ? ' (Set 2 unlocks in GW20).' : '.');
+  }
+  if (others.length) verdict += ' Also clearing its bar: ' + others.join(', ') + '.';
+  if (expiryNote && !forcedByExpiry) verdict += ' ' + expiryNote;
+
+  return {
+    status, normalSquad, normalHit, normalGw0, normalVal5, normalByWeek,
+    tc, bb,
+    fh: fh ? Object.assign(fh, { gain: fhGain }) : null,
+    wc: wc ? Object.assign(wc, { gain: wcGain, futurePerGw: wcFuturePerGw, bar: wcBar }) : null,
+    fhGain, wcGain, wcFuturePerGw, wcBar,
+    recommended, forcedByExpiry, qualifying, expiryNote, headline, verdict,
+  };
+}
+
 // ----------------------------- ANALYSE ---------------------------------------
 const VIEW_KEYS = ['ALL', 'GKP', 'DEF', 'MID', 'FWD'];
 const VIEW_NAMES = { ALL: 'Best overall', GKP: 'Goalkeeper', DEF: 'Defender', MID: 'Midfielder', FWD: 'Forward' };
@@ -1003,6 +1704,7 @@ function analyse(ctx) {
     views[key] = Object.assign({ one, two, alternatives: singles.slice(0, t.alternativesShown).map(describe) }, decide(one, two));
   });
   const { one, two, pick, verdict } = views.ALL;
+  const chips = analyseChips(ctx, squad, candidates, pool, found, views.ALL);
 
   // Shortlist for the fixture grid: every player the transfer views suggested, best projection first.
   const seen = new Set();
@@ -1016,7 +1718,7 @@ function analyse(ctx) {
   shortlist.sort((a, b) => b.xHorizon - a.xHorizon);
 
   return {
-    ctx, squad, team, bench, captain: order[0], vice: order[1], captainOptions: order.slice(0, 4), one, two, pick, verdict, views,
+    ctx, squad, team, bench, captain: order[0], vice: order[1], captainOptions: order.slice(0, 4), one, two, pick, verdict, views, chips,
     candidates, shortlist: shortlist.slice(0, 10), poolSize: candidates.length, generated: new Date(),
   };
 }
@@ -1162,6 +1864,132 @@ function transferView(m, key) {
   return '<div class="view view-' + key + '">' + html + '</div>';
 }
 
+function chipListNames(list, limit) {
+  if (!list || !list.length) return 'None';
+  const shown = list.slice(0, limit).map((p) => esc(p.name) + ' <small>(' + p.club + ')</small>');
+  if (list.length > limit) shown.push('+' + (list.length - limit) + ' more');
+  return shown.join(', ');
+}
+
+function tripleCaptainPane(m) {
+  const c = m.chips, tc = c.tc, cap = tc.captain;
+  const f = cap.fixtures[0] && cap.fixtures[0].list[0];
+  const barNote = tc.dgwExpected
+    ? (tc.hasScheduledDgw ? 'DGW scheduled before expiry' : 'holding out for expected Set 2 DGWs')
+    : 'no DGW expected before expiry';
+  const runners = tc.options.slice(1, 4).map((p) => '<li><span><b>' + esc(p.name) + '</b> <small>' + p.club + ' · ' + esc(nextOpp(p)) + '</small></span><span>' + r1(p.xNext) + ' <small>(' + r1(p.xNext * 3) + ' ×3)</small></span></li>').join('');
+  const ftNote = tc.transferTarget
+    ? '<p class="small"><b>1-FT option outside squad:</b> bringing in <b>' + esc(tc.transferTarget.inn.name) + '</b> (' + tc.transferTarget.inn.club + ') projects ' + r1(tc.transferTarget.inn.xNext) + ' pts (' + r1(tc.transferTarget.inn.xNext * 3) + ' tripled).</p>'
+    : '';
+  let futureNote = '';
+  if (tc.heldBackBy) {
+    futureNote = '<p class="small"><b>Held for better horizon option:</b> ' + esc(cap.name) + ' clears the ' + r1(tc.bar) + '-pt bar, but <b>' + esc(tc.heldBackBy.player.name) + '</b> (' + tc.heldBackBy.player.club + ') projects <b>' + r1(tc.heldBackBy.points) + '</b> pts in <b>GW' + tc.heldBackBy.gw + '</b> (' + esc(tc.heldBackBy.opp) + ').</p>';
+  } else if (tc.bestFuture && tc.bestFuture.points > tc.gain + 0.3) {
+    futureNote = '<p class="small"><b>Best upcoming spot in horizon before expiry:</b> <b>' + esc(tc.bestFuture.player.name) + '</b> (' + tc.bestFuture.player.club + ') in <b>GW' + tc.bestFuture.gw + '</b> (' + esc(tc.bestFuture.opp) + ' · ' + r1(tc.bestFuture.points) + ' pts).</p>';
+  }
+  return '<div class="chip-pane" data-pane="3xc" style="display:none">' +
+    '<div class="planhead"><p class="kicker">Triple Captain target</p><p class="gain">' + r1(tc.tripled) + ' pts (3×)</p></div>' +
+    '<p><b>' + esc(cap.name) + '</b> (' + cap.club + ' · ' + (f ? esc(nextOpp(cap)) : 'No fixture') + ') projects <b>' + r1(tc.gain) + '</b> pts — Triple Captain adds <b>+' + r1(tc.gain) + '</b> extra points over regular 2× captaincy. Bar: ' + r1(tc.bar) + ' pts (' + barNote + ').</p>' +
+    futureNote + ftNote +
+    (runners ? '<p class="kicker" style="margin-top:8px">Other Triple Captain candidates</p><ul class="alts">' + runners + '</ul>' : '') +
+    '<p class="small" style="margin-top:8px;color:#4A5878">The team sheet and armband below now preview Triple Captain (TC) on your active squad.</p></div>';
+}
+
+function benchBoostPane(m) {
+  const c = m.chips, bb = c.bb;
+  const rows = bb.bench.map((p, i) => '<tr><td>' + (p.pos === 'GKP' ? 'GK' : 'Sub ' + i) + '</td><td><b>' + esc(p.name) + '</b> <small>' + p.club + ' ' + p.pos + '</small></td>' +
+    '<td>' + esc(nextOpp(p)) + '</td><td class="num' + (p.avail < 0.75 ? ' warn' : '') + '">' + pct(p.avail) + '</td><td class="num strong">' + r1(p.xNext) + '</td></tr>').join('');
+  const ftNote = bb.bestMove
+    ? '<p class="small"><b>1-FT Bench Boost move:</b> ' + esc(bb.bestMove.out.name) + ' → <b>' + esc(bb.bestMove.inn.name) + '</b> gains +' + r1(bb.bestMove.gain15) + ' pts across all 15 this week (bench +' + r1(bb.bestMove.newBenchGain) + ' pts, leaves ' + money(bb.bestMove.left) + ').</p>'
+    : '';
+  return '<div class="chip-pane" data-pane="bboost" style="display:none">' +
+    '<div class="planhead"><p class="kicker">Bench Boost preview</p><p class="gain">+' + r1(bb.gain) + ' pts</p></div>' +
+    '<p>Your four bench players project <b>+' + r1(bb.gain) + '</b> pts in GW' + m.ctx.next.id + ' (bar +' + r1(bb.bar) + '), lifting your 15-man total to <b>' + r1(bb.total15) + '</b> pts.' + (bb.allFit ? '' : ' Note: one or more bench players are below 75% fit.') + '</p>' +
+    '<div class="scroll"><table class="mini" style="min-width:460px"><tr><th>Slot</th><th>Player</th><th>Fixture</th><th class="num">Avail</th><th class="num">Next GW</th></tr>' + rows + '</table></div>' +
+    ftNote +
+    '<p class="small" style="margin-top:8px;color:#4A5878">The pitch bench row below highlights your active Bench Boost.</p></div>';
+}
+
+function freeHitPane(m) {
+  const c = m.chips, fh = c.fh;
+  if (!fh) return '';
+  return '<div class="chip-pane" data-pane="freehit" style="display:none">' +
+    '<div class="planhead"><p class="kicker">Free Hit · GW' + m.ctx.next.id + ' only</p><p class="gain">' + signed(fh.gain) + ' pts</p></div>' +
+    '<div class="chip-figs">' +
+    '<div><b>' + r1(fh.gw0Total) + '</b><span>FH XI + C</span></div>' +
+    '<div><b>' + r1(c.normalGw0) + '</b><span>Normal XI + C</span></div>' +
+    '<div><b>' + signed(fh.gain) + '</b><span>1-GW gain</span></div>' +
+    '<div><b>' + money(fh.left) + '</b><span>Bank left</span></div></div>' +
+    '<p class="small"><b>Kept (' + fh.kept.length + '):</b> ' + chipListNames(fh.kept, 15) + '.</p>' +
+    '<p class="small"><b>Brought in (' + fh.ins.length + '):</b> ' + fh.ins.map((p) => '<b>' + esc(p.name) + '</b> <small>(' + p.club + ' ' + p.pos + ' · ' + money(p.cost) + ' · ' + r1(p.xNext) + ')</small>').join(', ') + '.</p>' +
+    '<p class="small" style="color:#4A5878">Maximises GW' + m.ctx.next.id + ' starting XI + captain points only (bench quality rules ignored; cheapest legal bench used unless spare cash remains). Squad reverts next gameweek. The pitch and armband below now show the Free Hit team.</p></div>';
+}
+
+function wildcardPane(m) {
+  const c = m.chips, wc = c.wc, ctx = m.ctx;
+  if (!wc) return '';
+  const weekRows = ctx.weeks.map((w, i) => {
+    const nVal = c.normalByWeek[i].val, wVal = wc.byWeek[i].val, diff = wVal - nVal;
+    return '<tr><td><b>GW' + w.gw + '</b> <small>(×' + w.weight + ')</small></td><td class="num">' + r1(nVal) + '</td><td class="num strong">' + r1(wVal) + '</td><td class="num ' + (diff >= 0 ? 'pos' : 'neg') + '">' + signed(diff) + '</td></tr>';
+  }).join('');
+  const wcOrder = [...['GKP', 'DEF', 'MID', 'FWD'].flatMap((pos) => wc.team.xi.filter((p) => p.pos === pos)), ...wc.bench];
+  const gwHeads = ctx.weeks.map((w) => '<th class="c">GW' + w.gw + '</th>').join('');
+  const wcGridRows = wcOrder.map((p) => {
+    const role = p === wc.captain ? 'C' : p === wc.vice ? 'V' : wc.team.xi.includes(p) ? '' : 'Bench';
+    const ownedTag = ctx.squadIds.includes(p.id) ? '' : ' <span class="tag in">NEW</span>';
+    return '<tr' + (wc.team.xi.includes(p) ? '' : ' class="benchrow"') + '><td class="who"><b>' + esc(p.name) + '</b>' + ownedTag + ' <small>' + p.pos + ' · ' + p.club + ' · ' + money(p.cost) + '</small> <span class="role">' + role + '</span></td>' +
+      gridCells(p) + '<td class="num strong">' + r1(p.xNext) + '</td><td class="num">' + r1(p.xHorizon) + '</td></tr>';
+  }).join('');
+  return '<div class="chip-pane" data-pane="wildcard" style="display:none">' +
+    '<div class="planhead"><p class="kicker">Wildcard · ' + ctx.weeks.length + '-GW squad</p><p class="gain">' + signed(wc.gain) + ' pts</p></div>' +
+    '<div class="chip-figs">' +
+    '<div><b>' + r1(wc.horizonVal) + '</b><span>Wildcard (' + ctx.weeks.length + ' GW)</span></div>' +
+    '<div><b>' + r1(c.normalVal5) + '</b><span>Normal (' + ctx.weeks.length + ' GW)</span></div>' +
+    '<div><b>' + signed(wc.futurePerGw) + '</b><span>Future pts/GW</span></div>' +
+    '<div><b>' + money(wc.left) + '</b><span>Bank left</span></div></div>' +
+    '<p class="small"><b>Kept (' + wc.kept.length + '):</b> ' + chipListNames(wc.kept, 15) + '.</p>' +
+    '<p class="small"><b>Out (' + wc.outs.length + '):</b> ' + chipListNames(wc.outs, 15) + ' · <b>In (' + wc.ins.length + '):</b> ' + chipListNames(wc.ins, 15) + '.</p>' +
+    '<div class="scroll"><table class="mini" style="min-width:420px"><tr><th>Gameweek</th><th class="num">Normal</th><th class="num">Wildcard</th><th class="num">Gain</th></tr>' + weekRows + '</table></div>' +
+    '<details><summary>Wildcard 15-man squad &amp; ' + ctx.weeks.length + '-GW fixtures</summary><div class="grid scroll"><table><thead><tr><th>Player</th>' + gwHeads + '<th class="num">Next</th><th class="num">' + ctx.weeks.length + ' GW</th></tr></thead><tbody>' + wcGridRows + '</tbody></table></div></details>' +
+    '<p class="small" style="color:#4A5878">Built over the full ' + ctx.weeks.length + '-GW weighted horizon with bench quality counted (' + ctx.cfg.bench.outfieldWeight + ' outfield, ' + ctx.cfg.bench.keeperWeight + ' GK). The pitch and armband below now show the Wildcard team.</p></div>';
+}
+
+function chipsBox(m) {
+  const c = m.chips, st = c.status, ctx = m.ctx;
+  const setLabel = ctx.next.id <= 19 ? 'Set 1 (use by GW19)' : 'Set 2 (GW20–38)';
+  const weeksLeft = ctx.next.id <= 19 ? (19 - ctx.next.id + 1) : (38 - ctx.next.id + 1);
+  const recCls = c.recommended ? 'chip-rec active' : 'chip-rec';
+  const pills = [
+    '<button type="button" class="chip-pill active" data-chip="none"><span class="cp-name">No chip</span><small class="cp-sub">Normal squad</small></button>',
+    ...CHIP_KEYS.map((key) => {
+      const s = st[key];
+      if (!s.available) {
+        return '<button type="button" class="chip-pill used" disabled aria-disabled="true"><span class="cp-name">' + esc(s.name) + '</span><small class="cp-sub">' + esc(s.badge) + '</small></button>';
+      }
+      let sub = '';
+      if (key === '3xc') sub = r1(c.tc.gain) + ' pts (' + r1(c.tc.tripled) + ' ×3)';
+      else if (key === 'bboost') sub = '+' + r1(c.bb.gain) + ' bench';
+      else if (key === 'freehit') sub = c.fh ? signed(c.fhGain) + ' pts (1 GW)' : 'Unavailable';
+      else if (key === 'wildcard') sub = c.wc ? signed(c.wcGain) + ' pts (' + ctx.weeks.length + ' GW)' : 'Unavailable';
+      const sug = c.recommended === key ? ' <span class="cp-tag">Suggested</span>' : '';
+      return '<button type="button" class="chip-pill' + (c.recommended === key ? ' rec' : '') + '" data-chip="' + key + '"><span class="cp-name">' + esc(s.name) + sug + '</span><small class="cp-sub">' + esc(sub) + '</small></button>';
+    }),
+  ].join('');
+
+  const panes = [
+    st['3xc'].available ? tripleCaptainPane(m) : '',
+    st.bboost.available ? benchBoostPane(m) : '',
+    st.freehit.available ? freeHitPane(m) : '',
+    st.wildcard.available ? wildcardPane(m) : '',
+  ].join('');
+
+  return '<section class="box chips-box" id="chips-box">' +
+    '<div class="chips-head"><div><p class="kicker">Chips · ' + setLabel + ' · ' + weeksLeft + ' GW' + (weeksLeft === 1 ? '' : 's') + ' left</p><h2>Chip strategy</h2></div></div>' +
+    '<div class="' + recCls + '"><p class="kicker">' + (c.recommended ? 'Soft chip recommendation' : 'Chip advice') + '</p><h3>' + esc(c.headline) + '</h3><p class="small">' + esc(c.verdict) + '</p></div>' +
+    '<div class="chip-pills" role="group" aria-label="Preview a chip">' + pills + '</div>' +
+    '<div id="chip-detail">' + panes + '</div></section>';
+}
+
 // ---- fixtures tab ----
 function gridRow(m, p, kind) {
   const role = p === m.captain ? 'C' : p === m.vice ? 'V' : kind === 'bench' ? 'Bench' : '';
@@ -1174,7 +2002,7 @@ function gridRow(m, p, kind) {
 }
 // Everything the comparison and transfer lock-in need, for your squad and every regular starter who could be bought.
 function compareData(m) {
-  const ctx = m.ctx;
+  const ctx = m.ctx, c = m.chips;
   const pack = (p, inSquad) => {
     const f = p.fixtures[0] && p.fixtures[0].list[0];
     const ga = (p.nextParts.goals || 0) + (p.nextParts.assists || 0);
@@ -1190,17 +2018,36 @@ function compareData(m) {
       weeks: fixtureWeeks(p).map((w) => w.list.map((x) => ({ t: x.t, g: x.g, bg: x.bg, fg: x.fg }))),
     };
   };
+  const players = m.squad.map((p) => pack(p, true)).concat(m.candidates.map((p) => pack(p, false)));
+  const packedIds = new Set(players.map((p) => p.id));
+  [c.status.freehit.available && c.fh && c.fh.squad, c.status.wildcard.available && c.wc && c.wc.squad].forEach((sq) => {
+    if (!sq) return;
+    sq.forEach((p) => {
+      if (packedIds.has(p.id)) return;
+      packedIds.add(p.id);
+      players.push(pack(p, ctx.squadIds.includes(p.id)));
+    });
+  });
   const best = m.views.ALL.one;   // the best single move: affordable on its own
   return {
     teamId: ctx.entry.id, gw: ctx.next.id, upsideWeight: ctx.cfg.captain.upsideWeight,
     bank: ctx.bank, teamLimit: ctx.teamLimit, gws: ctx.weeks.map((w) => w.gw),
     squadIds: m.squad.map((p) => p.id),
-    players: m.squad.map((p) => pack(p, true)).concat(m.candidates.map((p) => pack(p, false))),
+    players,
     start: best ? { out: best.moves[0].out.id, inn: best.moves[0].inn.id } : null,
+    chips: {
+      recommended: c.recommended,
+      available: CHIP_KEYS.filter((k) => c.status[k].available),
+      fhIds: c.status.freehit.available && c.fh ? c.fh.squad.map((p) => p.id) : null,
+      fhXiIds: c.status.freehit.available && c.fh ? c.fh.xi.map((p) => p.id) : null,
+      fhBank: c.status.freehit.available && c.fh ? c.fh.left : null,
+      wcIds: c.status.wildcard.available && c.wc ? c.wc.squad.map((p) => p.id) : null,
+      wcBank: c.status.wildcard.available && c.wc ? c.wc.left : null,
+    },
   };
 }
-// Plain JavaScript for the comparison panel and locking in transfers in the browser.
-// Locking in a transfer updates the starting eleven, bench, armband and bank
+// Plain JavaScript for the comparison panel, chip previews, and locking in transfers in the browser.
+// Locking in a transfer or previewing a chip updates the starting eleven, bench, armband and bank
 // right on the page without needing to re-run the script or spend odds credits.
 const COMPARE_SCRIPT = `
 (function () {
@@ -1209,11 +2056,20 @@ const COMPARE_SCRIPT = `
   var outSel = document.getElementById('cmp-out'), inSel = document.getElementById('cmp-in');
   var lockCmpBtn = document.getElementById('cmp-lock');
   var storageKey = 'fpl_locked_' + D.teamId + '_' + D.gw;
+  var chipKey = 'fpl_chip_' + D.teamId + '_' + D.gw;
   var locked = [];
+  var activeChip = 'none';
   try {
     var saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
     if (Array.isArray(saved)) locked = saved.filter(function (x) { return Array.isArray(x) && x.length === 2; });
   } catch (e) { locked = []; }
+  try {
+    var savedChip = localStorage.getItem(chipKey);
+    var availChips = (D.chips && D.chips.available) || [];
+    if (savedChip && availChips.indexOf(savedChip) !== -1) {
+      if ((savedChip !== 'freehit' || D.chips.fhIds) && (savedChip !== 'wildcard' || D.chips.wcIds)) activeChip = savedChip;
+    }
+  } catch (e) { activeChip = 'none'; }
 
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function money(t) { return '£' + (t / 10).toFixed(1) + 'm'; }
@@ -1223,6 +2079,12 @@ const COMPARE_SCRIPT = `
     try {
       if (locked.length) localStorage.setItem(storageKey, JSON.stringify(locked));
       else localStorage.removeItem(storageKey);
+    } catch (e) { /* private browsing */ }
+  }
+  function saveChip() {
+    try {
+      if (activeChip && activeChip !== 'none') localStorage.setItem(chipKey, activeChip);
+      else localStorage.removeItem(chipKey);
     } catch (e) { /* private browsing */ }
   }
 
@@ -1259,37 +2121,59 @@ const COMPARE_SCRIPT = `
     return { xi: best.xi, bench: bench };
   }
 
-  function renderArmband(order) {
+  function renderArmband(order, chip) {
     var c = order[0], v = order[1], f = c.nextFx;
     var others = order.slice(2, 4).map(function (p) { return esc(p.name) + ' ' + r1(p.xNext); }).join(', then ');
-    var line = (f ? esc(f.opp) + (f.home ? ' at home.' : ' away.') : 'No fixture.') + ' Projected ' + r1(c.xNext) + ' before doubling';
+    var isTC = chip === '3xc';
+    var kicker = isTC ? 'The armband · Triple Captain (3×)' : 'The armband';
+    var line = (f ? esc(f.opp) + (f.home ? ' at home.' : ' away.') : 'No fixture.') +
+      (isTC ? ' Projected ' + r1(c.xNext) + ' (' + r1(c.xNext * 3) + ' tripled; +' + r1(c.xNext) + ' vs 2×)' : ' Projected ' + r1(c.xNext) + ' before doubling');
     line += c.scorerPct ? '; bookmakers give him ' + c.scorerPct + ' to score if he plays.' : '.';
     var rankNote = D.upsideWeight !== 1
       ? ' Ranked by an upside-weighted score (goals, assists &amp; bonus ×' + D.upsideWeight + '); figures shown are plain expected points.'
       : ' When these are this close, the model has no real opinion.';
+    var figs = isTC
+      ? '<div><b>' + r1(c.xNext * 3) + '</b><span>Tripled (3×)</span></div><div><b>+' + r1(c.xNext) + '</b><span>TC extra</span></div>'
+      : '<div><b>' + r1(c.xNext) + '</b><span>Projected</span></div>';
     document.getElementById('armband-box').innerHTML =
-      '<p class="kicker">The armband</p><h2>' + esc(c.name) + '</h2><p>' + line + '</p>' +
-      '<div class="figs"><div><b>' + r1(c.xNext) + '</b><span>Projected</span></div>' +
+      '<p class="kicker">' + kicker + '</p><h2>' + esc(c.name) + '</h2><p>' + line + '</p>' +
+      '<div class="figs">' + figs +
       '<div><b>' + pct(c.gaShare) + '</b><span>From goals &amp; assists</span></div>' +
       (c.scorerPct ? '<div><b>' + c.scorerPct + '</b><span>To score</span></div>' : '') +
       (f ? '<div><b>' + f.goals + '</b><span>Expected goals</span></div>' : '') + '</div>' +
       '<p class="small">Vice: ' + esc(v.name) + ' ' + r1(v.xNext) + (others ? ' · close behind: ' + others : '') + '.' + rankNote + '</p>';
   }
 
-  function renderPitch(team, cap, vice) {
+  function renderPitch(team, cap, vice, chip) {
     var form = ['DEF', 'MID', 'FWD'].map(function (pos) { return team.xi.filter(function (p) { return p.pos === pos; }).length; }).join('-');
-    document.getElementById('sheet-head').textContent = 'Team sheet · ' + form;
+    var chipName = { '3xc': 'Triple Captain', bboost: 'Bench Boost', freehit: 'Free Hit squad', wildcard: 'Wildcard squad' }[chip];
+    document.getElementById('sheet-head').textContent = 'Team sheet · ' + form + (chipName ? ' · ' + chipName : '');
     function card(p) {
-      var badge = p === cap ? '<span class="badge">C</span>' : p === vice ? '<span class="badge">V</span>' : '';
+      var capTag = chip === '3xc' ? 'TC' : 'C';
+      var badge = p === cap ? '<span class="badge">' + capTag + '</span>' : p === vice ? '<span class="badge">V</span>' : '';
       var flag = p.avail < 1 ? '<span class="doubt">' + pct(p.avail) + ' fit</span>' : '';
       return '<div class="card">' + badge + '<span class="pn">' + esc(p.name) + '</span><span class="po">' + esc(p.nextOpp) + '</span><span class="px">' + r1(p.xNext) + '</span>' + flag + '</div>';
     }
     function line(pos) { return '<div class="line">' + team.xi.filter(function (p) { return p.pos === pos; }).map(card).join('') + '</div>'; }
+    var bbTotal = team.bench.reduce(function (s, p) { return s + p.xNext; }, 0);
+    var benchCls = 'benchrow-p' + (chip === 'bboost' ? ' bb-active' : '');
+    var benchLbl = chip === 'bboost' ? 'Bench Boost (+' + r1(bbTotal) + ')' : 'Bench';
     var benchHtml = team.bench.map(function (p, i) {
       return '<div class="bp"><small>' + (p.pos === 'GKP' ? 'GK' : i) + '</small> <b>' + esc(p.name) + '</b>' +
         (p.avail < 1 ? ' <small class="doubtb">' + pct(p.avail) + ' fit</small>' : '') + ' <span>' + r1(p.xNext) + '</span></div>';
     }).join('');
-    document.getElementById('pitch-box').innerHTML = line('FWD') + line('MID') + line('DEF') + line('GKP') + '<div class="benchrow-p"><span class="lbl">Bench</span>' + benchHtml + '</div>';
+    document.getElementById('pitch-box').innerHTML = line('FWD') + line('MID') + line('DEF') + line('GKP') + '<div class="' + benchCls + '"><span class="lbl">' + benchLbl + '</span>' + benchHtml + '</div>';
+  }
+
+  function syncChipUI() {
+    document.querySelectorAll('[data-chip]').forEach(function (btn) {
+      var k = btn.getAttribute('data-chip');
+      if (k === activeChip) btn.classList.add('active');
+      else btn.classList.remove('active');
+    });
+    document.querySelectorAll('[data-pane]').forEach(function (pane) {
+      pane.style.display = pane.getAttribute('data-pane') === activeChip ? 'block' : 'none';
+    });
   }
 
   // Refresh the "Swap out" dropdown in Compare a transfer so it always reflects the active squad.
@@ -1315,7 +2199,6 @@ const COMPARE_SCRIPT = `
   function renderSquad() {
     var state = activeState();
     locked = state.applied;
-    document.getElementById('hdr-bank').textContent = money(state.bank);
     var bar = document.getElementById('locked-bar');
     if (state.applied.length) {
       var names = state.applied.map(function (pr) { return byId[pr[0]].name + ' → ' + byId[pr[1]].name; }).join(', ');
@@ -1324,11 +2207,27 @@ const COMPARE_SCRIPT = `
     } else {
       bar.style.display = 'none';
     }
-    var team = bestEleven(state.squad);
-    var order = team.xi.slice().sort(function (a, b) { return b.capScore - a.capScore || b.xNext - a.xNext; });
-    renderArmband(order);
-    renderPitch(team, order[0], order[1]);
-    syncOutOptions(team, state);
+    var normalTeam = bestEleven(state.squad);
+    var displayTeam = normalTeam, displayBank = state.bank;
+    if (activeChip === 'freehit' && D.chips && D.chips.fhIds && D.chips.fhXiIds) {
+      var fhSquad = D.chips.fhIds.map(function (id) { return byId[id]; }).filter(Boolean);
+      var xiSet = D.chips.fhXiIds;
+      var fhXi = fhSquad.filter(function (p) { return xiSet.indexOf(p.id) !== -1; });
+      var fhBenchAll = fhSquad.filter(function (p) { return xiSet.indexOf(p.id) === -1; }).sort(function (a, b) { return b.xNext - a.xNext; });
+      var fhGk = fhBenchAll.find(function (p) { return p.pos === 'GKP'; });
+      displayTeam = { xi: fhXi, bench: (fhGk ? [fhGk] : []).concat(fhBenchAll.filter(function (p) { return p !== fhGk; })) };
+      displayBank = D.chips.fhBank;
+    } else if (activeChip === 'wildcard' && D.chips && D.chips.wcIds) {
+      var wcSquad = D.chips.wcIds.map(function (id) { return byId[id]; }).filter(Boolean);
+      displayTeam = bestEleven(wcSquad);
+      displayBank = D.chips.wcBank;
+    }
+    document.getElementById('hdr-bank').textContent = money(displayBank);
+    var order = displayTeam.xi.slice().sort(function (a, b) { return b.capScore - a.capScore || b.xNext - a.xNext; });
+    renderArmband(order, activeChip);
+    renderPitch(displayTeam, order[0], order[1], activeChip);
+    syncOutOptions(normalTeam, state);
+    syncChipUI();
     var curKey = JSON.stringify(state.applied);
     document.querySelectorAll('[data-lock]').forEach(function (btn) {
       var isSame = btn.getAttribute('data-lock') === curKey;
@@ -1366,6 +2265,14 @@ const COMPARE_SCRIPT = `
   outSel.addEventListener('change', update); inSel.addEventListener('change', update);
   document.querySelectorAll('[data-out]').forEach(function (btn) { btn.addEventListener('click', function () { outSel.value = btn.getAttribute('data-out'); update(); document.getElementById('compare').scrollIntoView({ behavior: 'smooth' }); }); });
   document.querySelectorAll('[data-in]').forEach(function (btn) { btn.addEventListener('click', function () { inSel.value = btn.getAttribute('data-in'); update(); document.getElementById('compare').scrollIntoView({ behavior: 'smooth' }); }); });
+  document.querySelectorAll('[data-chip]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (btn.disabled) return;
+      activeChip = btn.getAttribute('data-chip') || 'none';
+      saveChip();
+      renderSquad();
+    });
+  });
   document.querySelectorAll('[data-lock]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       locked = JSON.parse(btn.getAttribute('data-lock'));
@@ -1391,7 +2298,7 @@ const COMPARE_SCRIPT = `
     renderSquad();
   });
   if (D.start) { outSel.value = D.start.out; inSel.value = D.start.inn; }
-  if (locked.length) renderSquad(); else update();
+  if (locked.length || activeChip !== 'none') renderSquad(); else { syncChipUI(); update(); }
 })();`;
 
 function renderHtml(m) {
@@ -1487,10 +2394,30 @@ details{margin:6px 0 8px;font-size:14px}summary{cursor:pointer;font-weight:600;m
 .pn{font-weight:700;font-size:14px}.po{font-size:12px;color:#4A5878}.px{font-family:Anton,Impact,sans-serif;font-size:30px;line-height:1.1}
 .doubt{font-size:11px;font-weight:700;color:#8A1A0E}
 .benchrow-p{border-top:2px solid rgba(244,241,234,.6);padding-top:14px;display:flex;flex-wrap:wrap;justify-content:center;gap:10px;align-items:center}
+.benchrow-p.bb-active{background:rgba(242,194,48,.18);border-top-color:#F2C230;padding:12px 10px}
 .benchrow-p .lbl{color:#F4F1EA;font-size:13px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.benchrow-p.bb-active .lbl{color:#F2C230}
 .bp{background:#F4F1EA;padding:6px 12px;font-size:14px}.bp span{font-family:Anton,Impact,sans-serif;font-size:18px;margin-left:4px}.bp small{color:#4A5878}.doubtb{color:#8A1A0E!important;font-weight:700}
 .box{background:#FFF;border:2px solid #0B1F4D;padding:20px;display:flex;flex-direction:column;gap:14px}
 .box h2{margin:0;font-family:Anton,Impact,sans-serif;font-weight:400;font-size:34px;text-transform:uppercase}
+.chips-head{display:flex;justify-content:space-between;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.chip-rec{background:#F7F4EC;border-left:4px solid #0B1F4D;padding:12px 14px;display:flex;flex-direction:column;gap:4px}
+.chip-rec.active{background:#FDF2F4;border-left-color:#C8102E}
+.chip-rec h3{margin:0;font-family:Anton,Impact,sans-serif;font-weight:400;font-size:26px;text-transform:uppercase}
+.chip-rec p{margin:0}
+.chip-pills{display:flex;flex-wrap:wrap;gap:8px}
+.chip-pill{display:flex;flex-direction:column;align-items:flex-start;min-height:48px;padding:8px 14px;border:2px solid #0B1F4D;background:#FFF;color:#0B1F4D;cursor:pointer;text-align:left;font-family:inherit}
+.chip-pill .cp-name{font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px}
+.chip-pill .cp-sub{font-size:12px;color:#4A5878}
+.chip-pill.rec{border-color:#C8102E}
+.chip-pill.active{background:#0B1F4D;color:#FFF}.chip-pill.active .cp-sub{color:#D5DCEB}
+.chip-pill.used{background:#EDE9DF;border-color:#C5BFA8;color:#7A8296;cursor:not-allowed;opacity:.75}.chip-pill.used .cp-sub{color:#7A8296}
+.cp-tag{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;background:#C8102E;color:#FFF;padding:1px 5px}
+.chip-pane{border-top:2px solid #E2DCCB;padding-top:14px;display:flex;flex-direction:column;gap:10px}
+.chip-pane p{margin:0}
+.chip-figs{display:flex;flex-wrap:wrap;gap:22px}.chip-figs div{display:flex;flex-direction:column}
+.chip-figs b{font-family:Anton,Impact,sans-serif;font-weight:400;font-size:30px;line-height:1.05}
+.chip-figs span{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#4A5878}
 .pick{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-end}
 .pick label{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
 select{font:500 16px Inter,system-ui,sans-serif;min-height:44px;max-width:100%;padding:0 10px;border:2px solid #0B1F4D;background:#FFF;color:#0B1F4D}
@@ -1524,6 +2451,7 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
   .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   nav.tabs label{padding:0 12px;font-size:14px}
   .armband h2{font-size:60px}.armband,.xfer{padding:18px}
+  .chip-pill{flex:1 1 calc(50% - 4px)}
   .line{gap:5px;flex-wrap:nowrap}.card{width:auto;flex:0 1 94px;min-width:0;padding:6px 3px 8px}
   .pn{font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.po{font-size:11px}.px{font-size:24px}
   .who small{display:block}
@@ -1548,6 +2476,7 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
     // ---- This week
     '<div class="panel p-week">' + warnings.map((w) => '<div class="alert">' + esc(w) + '</div>').join('') +
     '<div class="alert locked-bar" id="locked-bar" style="display:none"><span id="locked-text"></span><button type="button" class="btn" id="reset-locked">Reset squad</button></div>' +
+    chipsBox(m) +
     '<section class="row2">' + armband(m) +
     '<div class="xfer"><div class="views">' + viewButtons + VIEW_KEYS.map((k) => transferView(m, k)).join('') + '</div>' +
     '<label for="t-fix" class="btn dark" style="display:inline-flex;align-items:center;align-self:flex-start;font-size:14px;padding:0 16px">Compare on the fixture grid</label></div></section>' +
@@ -1585,6 +2514,7 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
     '<li><b>Horizon</b>: gameweeks ' + ctx.weeks.map((w) => w.gw).join(', ') + ', weighted ' + ctx.weeks.map((w) => w.weight).join(', ') + '.</li>' +
     '<li><b>Captain</b>: candidates from your eleven are ranked by an upside-weighted score (goals, assists and bonus ×' + cfg.captain.upsideWeight + ', floor points at face value); displayed numbers stay plain expected points.</li>' +
     '<li><b>Transfers</b>: every one- and two-player swap you can afford from ' + m.candidates.length + ' regular starters, scored by the change in whole-squad value (eleven + captain + bench at ' + cfg.bench.outfieldWeight + ') plus ' + cfg.transfers.moneyValue + ' pts per £1m of extra bank freed (capped at £' + r1(cfg.transfers.moneyValueCap) + 'm). A move is never recommended purely for cash: the player-projection part must be at least ' + signed(cfg.transfers.minPlayerGain) + ' pts.</li>' +
+    '<li><b>Chips</b>: measured against normal play (after free/recommended transfers, crediting any pending hit wiped by Wildcard/Free Hit) using exact selling prices for kept players. Triple Captain triggers at ' + r1(cfg.chips.tripleCaptainMinPoints) + ' pts when no Double Gameweeks are expected before expiry, or ' + r1(cfg.chips.tripleCaptainDgwMinPoints) + ' pts while a Double Gameweek is scheduled or expected (through GW' + cfg.chips.assumeDgwUntilGw + ' in Set 2) — and holds back if a reachable player projects at least ' + r1(cfg.chips.tripleCaptainHorizonMargin) + ' pts higher later in the horizon before expiry. Bench Boost triggers at +' + r1(cfg.chips.benchBoostMinPoints) + ' fit bench pts; Free Hit at +' + r1(cfg.chips.freeHitMinGain) + ' 1-GW pts (ignoring bench rules) when future weeks are within ' + r1(cfg.chips.wildcardMinFuturePerGw) + ' pts/GW of Wildcard; Wildcard at +' + r1(cfg.chips.wildcardMinGain) + ' weighted ' + ctx.weeks.length + '-GW pts and +' + r1(cfg.chips.wildcardMinFuturePerGw) + ' pts/GW across future weeks.</li>' +
     '<li><b>Selling prices and free transfers</b> aren\'t in the public data: both are worked out from your transfer history.</li></ul></section></div>' +
 
     '<footer>Generated ' + when(m.generated) + ' from the official FPL data' + (Object.keys(ctx.odds.goals).length ? ' and The Odds API' : '') + '. Estimates, not forecasts.</footer></main>' +
@@ -1623,6 +2553,7 @@ async function main() {
     console.log('Captain: ' + m.captain.name + ' (vice ' + m.vice.name + ')');
     const plan = m.pick === 'one' ? m.one : m.pick === 'two' ? m.two : null;
     console.log(plan ? 'Transfers: ' + plan.moves.map((mv) => mv.out.name + ' -> ' + mv.inn.name).join(', ') : 'Transfers: save it this week');
+    console.log('Chips: ' + m.chips.headline + ' (' + m.chips.verdict + ')');
     console.log(c.odds.status);
     if (c.track) console.log('Past gameweeks check: top 20 picks averaged ' + r1(c.track.topAverage) + ' pts v ' + r1(c.track.average) + ' for regular starters');
     console.log('Wrote ' + file);
@@ -1636,4 +2567,7 @@ async function main() {
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) main();
 
 // For testing only: lets a test script load these functions.
-if (typeof module !== 'undefined') module.exports = { goalsFromMatchOdds, goalsFromScorerOdds, findPlayer, sameTeam, winEdge, chanceOver, captainScore };
+if (typeof module !== 'undefined') module.exports = {
+  goalsFromMatchOdds, goalsFromScorerOdds, findPlayer, sameTeam, winEdge, chanceOver, captainScore,
+  chipAvailability, buildFreeHitSquad, buildWildcardSquad, fastSquadValue, analyseChips, CHIP_KEYS, CHIP_NAMES,
+};

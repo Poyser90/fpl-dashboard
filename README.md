@@ -101,15 +101,47 @@ matches this season, so a non-playing budget filler can never be suggested. A mo
 only recommended if it gains 1.5 points or more; otherwise the advice is to save the
 transfer. Extra transfers beyond your free ones cost 4 points.
 
+**Chips**: availability for each half-season set (`GW1–19` and `GW20–38`) is read from
+FPL's chip windows (`bootstrap-static/`) and your chip history (`entry/{id}/history/`).
+Every chip is measured against normal play (after any recommended free transfers, and
+crediting any pending hit that Wildcard or Free Hit would wipe), using exact selling prices
+when keeping existing players:
+
+- **Triple Captain**: recommends your highest upside-weighted starter if he clears
+  `chips.tripleCaptainMinPoints` (7.0 pts) when no Double Gameweeks are expected before
+  expiry, or `chips.tripleCaptainDgwMinPoints` (11.0 pts) when a Double Gameweek is
+  scheduled, postponed (`event: null`) fixtures exist, or it is Set 2 up to
+  `chips.assumeDgwUntilGw` (GW33) — and holds back if a reachable player projects at
+  least `chips.tripleCaptainHorizonMargin` (0.3 pts) higher in a later gameweek on the
+  horizon before the chip expires.
+- **Bench Boost**: triggers when all four bench players are at least 75% available and
+  project at least `chips.benchBoostMinPoints` (16.0 pts) combined.
+- **Free Hit**: picks the best legal starting XI + captain for the next gameweek only
+  (ignoring bench quality rules and using cheapest legal bench fodder unless spare cash
+  remains). Triggers when it gains at least `chips.freeHitMinGain` (+10.0 pts) this week
+  while your normal squad's future weeks (`GW+1..GW+4`) stay within
+  `chips.wildcardMinFuturePerGw` (4.5 pts/GW) of a Wildcard (or Wildcard is already used).
+- **Wildcard**: picks the optimal 15-man squad over the full 5-gameweek weighted horizon
+  with full bench quality and rotation rules. Triggers when it gains at least
+  `chips.wildcardMinGain` (+18.0 weighted pts, scaled near GW38) and at least
+  `chips.wildcardMinFuturePerGw` (4.5 pts/GW) over your normal squad in future weeks.
+- **Window expiry**: if available chips in the current half-season equal or exceed the
+  gameweeks remaining before expiry (GW19 or GW38), it recommends the highest-upside
+  remaining chip so nothing goes unused.
+
 ## The page
 
 Three tabs:
 
-- **This week**: the captain pick, the recommended transfers (with buttons for Best overall,
-  GKP, DEF, MID and FWD, each with a "Why, and the inputs" drop-down) and your eleven on a pitch
-  with the bench. Tap **Lock in** on any transfer (or in "Compare a transfer") to update the
-  starting eleven, bench, armband and bank right in the browser without re-running the script;
-  it is remembered in your browser for the current gameweek, with a **Reset squad** button to undo.
+- **This week**: the **Chip strategy** box (with a soft recommendation banner and clickable
+  pills for every available chip — already-used chips are greyed out), the captain pick,
+  the recommended transfers (with buttons for Best overall, GKP, DEF, MID and FWD, each
+  with a "Why, and the inputs" drop-down) and your eleven on a pitch with the bench.
+  Click any available chip pill to inspect its recommended target or full 15-man squad and
+  update the pitch and armband in the browser; tap **Lock in** on any transfer (or in
+  "Compare a transfer") to update the starting eleven, bench, armband and bank right in
+  the browser without re-running the script. Both are remembered in your browser for the
+  current gameweek, with a **Reset squad** button to undo locked transfers.
 - **Fixtures & targets**: a heat map of your squad and the model's shortlist over the next five
   gameweeks (blue = easier, orange = harder; each cell shows the team's expected goals
   for–against). Above it, "Compare a transfer": pick anyone in your squad and any regular
@@ -183,7 +215,10 @@ tool uses last season by default. To compare yourself, set `form.useLastSeason` 
 - **Free transfers** are not in the public data. They are replayed from your history
   (1 a week, roll to 5, Wildcard and Free Hit weeks keep the count unchanged).
 - **Selling prices** are worked out from what you paid (half of any rise, rounded down).
-- If either disagrees with the FPL site, set `freeTransfersOverride` or `bankOverride`.
+- **Pending chip activation**: if you have already activated a chip on the FPL site for
+  the upcoming deadline, the public API does not expose it until after the deadline.
+- If any of these disagree with the FPL site, set `freeTransfersOverride`,
+  `bankOverride` or `chipsOverride`.
 
 ## Tuning
 
@@ -209,6 +244,15 @@ the top of the page update too, so you can see whether a change helped.
 | `transfers.moneyValueCap` | maximum extra £m freed that earns credit, so hoarding cash can't win |
 | `transfers.minPlayerGain` | minimum player-projection gain required so a move is never recommended purely for cash |
 | `transfers.defaultView` | which transfer view the page opens on: `ALL`, `GKP`, `DEF`, `MID`, `FWD` |
+| `chips.tripleCaptainMinPoints` | plain expected points bar for Triple Captain when no DGWs are expected before expiry |
+| `chips.tripleCaptainDgwMinPoints` | plain expected points bar for Triple Captain while DGWs are scheduled or expected |
+| `chips.tripleCaptainHorizonMargin` | hold back Triple Captain if a reachable future player on the horizon beats this week by this many points |
+| `chips.assumeDgwUntilGw` | hold out for the DGW Triple Captain bar up to this GW in Set 2 even before DGWs are confirmed |
+| `chips.benchBoostMinPoints` | combined expected points across 4 fit bench players to recommend Bench Boost |
+| `chips.freeHitMinGain` | 1-week XI + captain gain required to recommend Free Hit |
+| `chips.wildcardMinGain` | 5-gameweek weighted squad-value gain required to recommend Wildcard |
+| `chips.wildcardMinFuturePerGw` | per-GW gain across `GW+1..GW+4` separating Wildcard from Free Hit |
+| `chips.poolDepth` | candidates kept per position and price level for Wildcard/Free Hit builders |
 | `odds.matchOddsWeight` | share of each team's expected goals taken from match odds (0 = off) |
 | `odds.goalscorerWeight` | share of each player's goal threat taken from goalscorer odds (0 = off) |
 | `odds.cacheHours` | how long fetched odds are reused before paying for fresh ones |

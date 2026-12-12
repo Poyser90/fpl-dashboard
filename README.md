@@ -60,7 +60,7 @@ using FPL's own points values (read from the API, so a rule change is picked up)
 
 | Part | How it's estimated |
 |---|---|
-| Minutes | chance he plays 60+ minutes (2 pts) or 1-59 (1 pt), from recent matches |
+| Minutes | chance he plays 60+ minutes (2 pts) or 1-59 (1 pt), from recent non-suspended matches (red-card dismissals before 60' and suspended games from red or yellow-card bans are skipped) |
 | Goals | his expected goals per 90 x his usual minutes x how leaky the opponent is x home/away |
 | Assists | the same with expected assists |
 | Clean sheet / goals conceded | from his team's expected goals against in that fixture |

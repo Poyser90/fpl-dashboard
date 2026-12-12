@@ -377,11 +377,43 @@ function lastSeasonRates(seasons, lastSeason, pos, cfg) {
   };
 }
 
+// Identifies matches whose minutes reflect a suspension rather than selection:
+// - a red-card match cut short before 60 minutes, plus up to 3 immediately following 0-minute matches,
+// - 0-minute matches immediately following a yellow-card accumulation threshold
+//   (5th yellow on/before GW19 = 1 match; 10th on/before GW32 = 2 matches; 15th = 3 matches).
+function suspensionMask(matches) {
+  const skip = new Array(matches.length).fill(false);
+  let yellows = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (m.red_cards > 0) {
+      if (m.minutes < 60) skip[i] = true;
+      for (let k = 1; k <= 3 && i + k < matches.length; k++) {
+        if (matches[i + k].minutes === 0) skip[i + k] = true;
+        else break;
+      }
+    }
+    const prev = yellows;
+    yellows += num(m.yellow_cards);
+    let ban = 0;
+    if (prev < 5 && yellows >= 5 && m.round <= 19) ban = 1;
+    else if (prev < 10 && yellows >= 10 && m.round <= 32) ban = 2;
+    else if (prev < 15 && yellows >= 15) ban = 3;
+    for (let k = 1; k <= ban && i + k < matches.length; k++) {
+      if (matches[i + k].minutes === 0) skip[i + k] = true;
+      else break;
+    }
+  }
+  return skip;
+}
+
 // A player's underlying rates, in three layers:
 //   1. a starting point: his rates last season (or the position average if he has none),
 //   2. this season's matches, which move him away from that starting point,
 //   3. recent matches (newer ones count more), which move him again.
-// Minutes come from recent matches only, so a player who has lost his place drops fast.
+// Minutes come from recent non-suspended matches (excluding red-card dismissals before 60'
+// and subsequent suspended games), so a player who has lost his place drops fast without
+// penalising returning regulars for bans.
 function playerRates(e, rows, seasons, lastSeason, posAverage, cfg, beforeRound) {
   const pos = POS[e.element_type];
   const need = cfg.defensive.threshold[pos];
@@ -399,6 +431,17 @@ function playerRates(e, rows, seasons, lastSeason, posAverage, cfg, beforeRound)
     });
   });
 
+  const skip = suspensionMask(matches);
+  const eligible = matches.filter((_, i) => !skip[i]);
+  const mins = tally();
+  eligible.forEach((m, i) => {
+    const w = Math.pow(cfg.form.decay, eligible.length - 1 - i);
+    mins.weight += w;
+    mins.nineties += w * Math.min(m.minutes, 90) / 90;
+    if (m.minutes >= 60) mins.full += w;
+    else if (m.minutes > 0) mins.short += w;
+  });
+
   const last = cfg.form.useLastSeason ? lastSeasonRates(seasons, lastSeason, pos, cfg) : null;
   const startWeight = last ? cfg.form.lastSeasonWeight : cfg.form.averageWeight;
   const k = cfg.form.seasonWeight;
@@ -411,10 +454,10 @@ function playerRates(e, rows, seasons, lastSeason, posAverage, cfg, beforeRound)
   return {
     matches: matches.length,
     hasLastSeason: !!last,
-    p60: recent.weight ? recent.full / recent.weight : 0,           // chance he plays 60+ minutes
-    pShort: recent.weight ? recent.short / recent.weight : 0,       // chance he plays 1-59 minutes
-    pPlay: recent.weight ? (recent.full + recent.short) / recent.weight : 0,
-    mins90: recent.weight ? recent.nineties / recent.weight : 0,    // expected share of 90 minutes
+    p60: mins.weight ? mins.full / mins.weight : 0,           // chance he plays 60+ minutes
+    pShort: mins.weight ? mins.short / mins.weight : 0,       // chance he plays 1-59 minutes
+    pPlay: mins.weight ? (mins.full + mins.short) / mins.weight : 0,
+    mins90: mins.weight ? mins.nineties / mins.weight : 0,    // expected share of 90 minutes
     xg90: layered('xg90', 'xg', 'nineties'),
     xa90: layered('xa90', 'xa', 'nineties'),
     saves90: layered('saves90', 'saves', 'nineties'),
@@ -2506,7 +2549,7 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
     '<p>' + trackRecord(ctx) + '</p><p>' + esc(ctx.odds.status) + (Object.keys(ctx.odds.goals).length ? ' The odds weightings (' + pct(cfg.odds.matchOddsWeight) + ' match odds, ' + pct(cfg.odds.goalscorerWeight) + ' goalscorer odds) are judgement, not tested on past gameweeks.' : '') + '</p></div>' +
     '<section style="display:flex;flex-direction:column;gap:12px"><div class="sect"><h2>Your squad and the inputs</h2></div><div class="scroll"><table class="mini"><tr><th>Role</th><th>Player</th><th>Club</th><th>Pos</th><th class="num">Price</th><th class="num">Sells for</th>' + INPUT_HEAD + '<th>Next GW points from</th></tr>' + squadRows + '</table></div></section>' +
     '<section><div class="sect"><h2>How the numbers are made</h2></div><ul class="how">' +
-    '<li><b>Minutes</b>: how often he has played 60+ minutes (2 points) or less (1 point), from recent matches: each match back counts ' + pct(cfg.form.decay) + ' as much as the one after. This keeps non-players off your bench.</li>' +
+    '<li><b>Minutes</b>: how often he has played 60+ minutes (2 points) or less (1 point), from recent matches: each match back counts ' + pct(cfg.form.decay) + ' as much as the one after. Red-card dismissals before 60 minutes and subsequent suspended matches (including yellow-card accumulation bans) are skipped so a suspension does not look like losing his place. This keeps non-players off your bench.</li>' +
     '<li><b>Player rates</b> are built in three layers: ' + (cfg.form.useLastSeason ? 'his record last season (worth ' + cfg.form.lastSeasonWeight + ' matches; the position average for players new to the league), ' : 'the position average (worth ' + cfg.form.averageWeight + ' matches), ') + 'then this season\'s matches, then recent form.</li>' +
     '<li><b>Goals and assists</b>: his rates × usual minutes × how leaky the opponent is × home or away.</li>' +
     '<li><b>Team strength</b>: expected goals in every match this season, ' + pct(cfg.teams.realGoalsWeight) + ' blended with real goals.</li>' +
@@ -2568,6 +2611,7 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
 
 // For testing only: lets a test script load these functions.
 if (typeof module !== 'undefined') module.exports = {
+  CONFIG, earlierMatches, suspensionMask, playerRates,
   goalsFromMatchOdds, goalsFromScorerOdds, findPlayer, sameTeam, winEdge, chanceOver, captainScore,
   chipAvailability, buildFreeHitSquad, buildWildcardSquad, fastSquadValue, analyseChips, CHIP_KEYS, CHIP_NAMES,
 };

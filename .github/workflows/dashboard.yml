@@ -1,10 +1,11 @@
 # Builds the FPL dashboard and publishes it to this repository's web page.
-# It only runs when you press "Run workflow" (on the Actions tab, or in the
-# GitHub app on your phone). There is no schedule, so no odds credits are
-# used unless you ask for a run.
+# Only manual builds deploy or read the odds key. Opt-in scheduled runs
+# preserve a model-only forecast in the final 12 hours before each deadline.
 name: Build FPL dashboard
 
 on:
+  schedule:
+    - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       fresh_odds:
@@ -14,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -23,6 +25,9 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || vars.FPL_AUTO_ARCHIVE == 'true'
+    outputs:
+      publish: ${{ steps.page.outputs.publish }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,10 +36,40 @@ jobs:
         with:
           node-version: 22
 
+      - name: Check for a nearby deadline
+        id: due
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          else
+            due=$(node fpl.js --due)
+            echo "build=$due" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run offline checks
+        if: steps.due.outputs.build == 'yes'
+        run: node --test
+
+      - name: Restore cumulative forecast archive
+        if: steps.due.outputs.build == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fpl-forecasts&per_page=100" \
+            | jq -r '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == env.GITHUB_REF_NAME and .workflow_run.head_repository_id == .workflow_run.repository_id)] | max_by(.id) | .id // empty')
+          if [[ -n "$id" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/forecasts.zip"
+            unzip -q "$RUNNER_TEMP/forecasts.zip" -d forecasts
+          fi
+
+      - name: Archive without odds or deployment
+        if: github.event_name == 'schedule' && steps.due.outputs.build == 'yes'
+        run: node fpl.js --archive-only
+
       # Reuse odds-cache.json across runs; fpl.js checks the 6-hour limit and gameweek.
       # Skipped if you ticked "Fetch fresh odds" when starting the workflow.
       - name: Restore cached odds
-        if: ${{ !inputs.fresh_odds }}
+        if: github.event_name == 'workflow_dispatch' && !inputs.fresh_odds
         uses: actions/cache/restore@v4
         with:
           path: odds-cache.json
@@ -43,13 +78,26 @@ jobs:
             odds-cache-
 
       - name: Build the dashboard
+        id: page
+        if: github.event_name == 'workflow_dispatch'
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}   # the hidden setting; never shown in logs
         run: |
           node fpl.js
+          if [[ ! -f dashboard.html ]]; then exit 0; fi
+          echo "publish=yes" >> "$GITHUB_OUTPUT"
           mkdir site
           cp dashboard.html site/index.html
           cp apple-touch-icon.png site/   # the home-screen icon
+
+      - name: Keep all forecasts and settled results together
+        if: steps.due.outputs.build == 'yes' && hashFiles('forecasts/**/*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpl-forecasts
+          path: forecasts/
+          overwrite: true
+          retention-days: 90
 
       - name: Save cached odds
         if: ${{ hashFiles('odds-cache.json') != '' }}
@@ -59,13 +107,16 @@ jobs:
           key: odds-cache-${{ github.run_id }}
 
       - uses: actions/configure-pages@v5
+        if: steps.page.outputs.publish == 'yes'
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.page.outputs.publish == 'yes'
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.publish == 'yes'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

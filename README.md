@@ -1,11 +1,11 @@
 # FPL weekly decision tool
 
-One script, no installs beyond Node.js (version 18 or newer). It reads the official
+No installs beyond Node.js (version 18 or newer). It reads the official
 public FPL data for team 5798790 and writes `dashboard.html`.
 
 ## Run it
 
-Keep `fpl.js` and `run.bat` in the same folder, then either:
+Keep `fpl.js`, `planner.js`, `planner-ui.js`, `forecasts.js` and `run.bat` together, then either:
 
 - double-click `run.bat` (builds the page and opens it), or
 - in a terminal in that folder: `node fpl.js`, then open `dashboard.html`.
@@ -19,7 +19,7 @@ If it says FPL returned HTTP 503, the game is updating (usual around deadlines).
 ## Running it from your phone (GitHub)
 
 The same script can run on GitHub's servers and publish the dashboard as a web page,
-so you don't need the laptop. It only runs when you ask:
+so you don't need the laptop. Publishing and fetching paid odds are manual.
 
 1. On your iPhone, open the GitHub app → your repository → Actions → "Build FPL dashboard"
    → Run workflow (or the same on github.com).
@@ -33,8 +33,19 @@ credits). Tick **Fetch fresh odds** on the Run workflow screen if you ever want 
 the 6-hour cache and pay for fresh odds (about 12 credits). The page is public to anyone
 who has the link; it only shows what FPL already makes public about your team.
 
-`.gitignore` stops `key.txt`, `odds-cache.json` and `dashboard.html` from ever being
-uploaded.
+Local builds keep `forecasts/`, `key.txt`, `odds-cache.json` and `dashboard.html` out of Git.
+The workflow restores its own cumulative `fpl-forecasts` artifact from the same branch
+and uploads it after each build. The artifact contains player IDs, predictions,
+input coverage and final scores. Only the report appears on Pages. Each upload
+requests 90 days of retention. Download a copy before a long break or if repository
+retention is shorter. Local and Actions records are independent.
+
+For automatic pre-deadline snapshots, set the Actions repository variable
+`FPL_AUTO_ARCHIVE` to `true` under Settings → Secrets and variables → Actions → Variables.
+The scheduled job checks every six hours, runs in the last 12 hours before the
+deadline and settles final results during the week after the season ends. It uses
+no odds credits and does not publish. A manual build updates the public report.
+GitHub may delay scheduled runs. A missed deadline is never backfilled.
 
 ## Why a script and not a page that fetches the data itself
 
@@ -131,7 +142,7 @@ when keeping existing players:
 
 ## The page
 
-Three tabs:
+Four tabs
 
 - **This week**: the **Chip strategy** box (with a soft recommendation banner and clickable
   pills for every available chip — already-used chips are greyed out), the captain pick,
@@ -141,7 +152,19 @@ Three tabs:
   update the pitch and armband in the browser; tap **Lock in** on any transfer (or in
   "Compare a transfer") to update the starting eleven, bench, armband and bank right in
   the browser without re-running the script. Both are remembered in your browser for the
-  current gameweek, with a **Reset squad** button to undo locked transfers.
+  next deadline. **Undo** restores the previous plan and **Reset GW** clears the first week.
+  A recommended pair is applied together. A Free Hit or Wildcard button loads its suggested
+  squad in place of this week's moves. Selecting the chip in Planner keeps your own moves.
+- **Planner** compares holding, buying now, rolling then buying next week and your
+  own sequence over three, four or five weeks (fewer near GW38). The first three
+  scenarios use no chips. Pick an outgoing and incoming player, then use **Compare
+  this move now vs later** to change the benchmark. Use a replacement button to
+  start from a preset, or select a week and **Add move**. For a jointly funded or
+  cross-club pair, choose **Pair with another move** before selecting the second
+  swap. Preview the bank, remaining transfers, hit and net points before saving.
+  Inspect the XI, bench and opponents under each week. Removing a move that breaks
+  a later week is blocked until you edit the dependent week. Shortening the horizon
+  hides later moves and preserves them. **Reset plan** clears the whole sequence.
 - **Fixtures & targets**: a heat map of your squad and the model's shortlist over the next five
   gameweeks (blue = easier, orange = harder; each cell shows the team's expected goals
   for–against). Above it, "Compare a transfer": pick anyone in your squad and any regular
@@ -153,7 +176,21 @@ Three tabs:
 - **How it works**: the full inputs for every squad player, the track record, the odds status
   and how the numbers are made.
 
-The page works on a phone; wide tables scroll sideways with names pinned.
+The planner saves locally by browser, team and season. It migrates old locks,
+checks every transaction against refreshed players, positions, prices, club limits,
+transfer limits and chip windows, and explains any discarded changes. After a deadline
+it drops elapsed weeks and checks future moves against the actual new squad.
+The last 30 edits are undoable within the current gameweek. Plans never send transfers to FPL.
+
+Planner scores are straight sums of projected XI points plus captain extras, Bench
+Boost if selected, and deductions for pending and planned hits. Blanks contribute zero
+and every fixture in a double counts. Today's prices are held constant, including the
+purchase price on a buyback. No auto-subs or unconfirmed rearrangements are assumed.
+A Free Hit restores the prior squad and bank for the next week. A Wildcard carries the
+changes forward. Both preserve banked transfers. The advice on This week uses the
+original squad and its own weighted objective, which also rewards bench depth and cash.
+
+The page works on a phone. Wide tables scroll sideways with names pinned.
 
 ## Bookmaker odds
 
@@ -186,10 +223,41 @@ testing them on past gameweeks would need historical odds, which cost extra. Set
 0 to switch that part off. If a bookmaker name can't be matched to an FPL player, the page
 lists it.
 
-## How well it works
+## Forecast reliability
+
+Each build checks for missing, incomplete and potentially stale histories and skips
+unfinished fixtures. The page flags stale snapshots (24 hours by default), expired
+odds and deadlines, and missing or unassigned fixtures. An asterisk in the planner
+marks a risk explained in the preview. The captain and squad inputs show typical
+single-fixture score ranges using the 10th and 90th percentiles of historical
+replay errors, grouped by position and projected whole-point band. With fewer than
+50 comparisons the estimate falls back to the whole position, then no range.
+These are historical spreads, with no guarantee of future coverage.
+
+Every build made before the deadline saves the first forecast per season, GW
+and model version under `forecasts/<season>/`. A later run cannot overwrite it.
+Run `node fpl.js --archive-only` for a local snapshot and scoring without paid odds
+or a dashboard rewrite. Set `FPL_ARCHIVE_DIR` to change the storage location.
+The version includes `CONFIG.modelVersion`, a fingerprint of prediction settings
+and scoring, and an odds suffix when match prices are used. Bump `modelVersion`
+when changing prediction logic. Players with unreliable or absent match histories
+are omitted from the archive. Blank weeks are included.
+
+After the gameweek is final, the next build checks `event/{gw}/live/` for actual
+player totals and saves them separately. Missing scores are excluded and retried.
+**How it works → Forecast record** shows errors per week and model, sample sizes,
+and mean absolute error across all scored player-weeks. Lower MAE and RMSE are
+better. Positive bias means predictions were too high. The form baseline uses
+the same players' last five match scores averaged and multiplied by fixtures
+scheduled at forecast time. Compare multiple weeks and check the sample sizes
+before interpreting differences as improvements.
+
+Run `node --test` for the offline planner and forecast tests.
+
+## Historical replay
 
 Every run replays this season's finished gameweeks (from gameweek 4), projecting each
-one using only what was known beforehand, and shows the result at the top of the page.
+one from earlier match history. This retrospective check appears separately under How it works.
 
 When this version was built (gameweeks 4-10 of 2026/27, about 1,350 matches by regular
 starters):
@@ -205,7 +273,7 @@ player hard towards his position's average scored very slightly higher in the re
 (0.29). The difference was well within the noise, and that version rates elite players
 as close to average, for example suggesting Haaland be sold for a £5.7m forward. So the
 tool uses last season by default. To compare yourself, set `form.useLastSeason` to
-`false`, run it, and look at the replay figures at the top of the page.
+`false`, run it, and look at the replay figures under How it works.
 
 ## What to distrust
 
@@ -222,8 +290,7 @@ tool uses last season by default. To compare yourself, set `form.useLastSeason` 
 
 ## Tuning
 
-Edit the `CONFIG` block at the top of `fpl.js`, save, run again. The replay figures at
-the top of the page update too, so you can see whether a change helped.
+Edit the `CONFIG` block at the top of `fpl.js`, save, then run again. The replay figures update too.
 
 | Setting | Effect |
 |---|---|

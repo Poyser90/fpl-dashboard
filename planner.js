@@ -75,7 +75,7 @@ function createPlanner(D, bestEleven) {
       const nextFt = unlimited ? left : Math.min(D.cap, left + 1);
       const squad = state.ids.map(id => players.get(id));
       const team = bestEleven(squad, i);
-      const captain = team.xi.slice().sort((a,b) => b.cap[i] - a.cap[i] || b.x[i] - a.x[i])[0];
+      const captain = team.captain;
       const bench = team.bench.reduce((s,p) => s + p.x[i], 0);
       const gross = team.total + captain.x[i] * (chip === '3xc' ? 2 : 1) + (chip === 'bboost' ? bench : 0);
       const closing = chip === 'freehit' ? before : state;

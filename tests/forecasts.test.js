@@ -105,3 +105,25 @@ test('historical ranges require enough observations and use positions separately
   assert.deepEqual(band('DEF',4),[2,10]);
   assert.ok(!band('MID',2));
 });
+
+test('early and close forecasts stay separate with simultaneous odds controls on the covered cohort',async t=>{
+  const {dir,ctx,next,players,before}=fixture(t);
+  ctx.cfg={closeHours:6};
+  ctx.version='2-match-scorer';
+  players[0].noOdds=6;
+  const early=snapshot(ctx,players,before-12*36e5), close=snapshot(ctx,players,before);
+  assert.equal(early.version,'2-match-scorer-early');
+  assert.equal(close.version,'2-match-scorer-close');
+  assert.deepEqual(close.controls,{1:6});
+  await archive(dir,ctx.season,[next],null,early);
+  await archive(dir,ctx.season,[next],null,close);
+  next.finished=next.data_checked=true;
+  const result=await archive(dir,ctx.season,[next],async()=>({elements:[
+    {id:1,stats:{total_points:9}},{id:2,stats:{total_points:13}},
+  ]}));
+  assert.equal(result.scores.length,2);
+  for (const r of result.scores) {
+    assert.equal(r.n,2);
+    assert.deepEqual(r.paired,{n:1,mae:2,noOdds:3});
+  }
+});

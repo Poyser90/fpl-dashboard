@@ -218,9 +218,13 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
     targets();
     const changes = result.plan[index].groups.map((g,j) => '<p class="week-move">' + esc(g.map(moveText).join(', ')) +
       ' <button class="btn" data-remove="' + j + '">Remove</button></p>').join('');
+    const [ten,fifteen,blank,ceiling] = w.captain.futureStats[index];
+    const pct = x=>Math.round(x*100)+'%';
     el('week-detail').innerHTML = changes + '<p><b>GW' + w.gw + ' · ' + esc(w.captain.name) + ' (C)</b> · ' +
       r1(w.gross) + ' projected − ' + w.hit + ' hit = ' + r1(w.net) + ' net · ' + w.left + ' free left' +
       (w.chip === 'freehit' ? ' · temporary squad and bank' : '') + '</p>' +
+      '<p class="small">Captain before multiplier · ' + r1(w.captain.x[index]) + ' xPts · 10+ ' + pct(ten) +
+      ' · 15+ ' + pct(fifteen) + ' · blank ' + pct(blank) + ' · 90th percentile ' + ceiling + '</p>' +
       '<details><summary>View XI, bench and fixtures</summary><div class="scroll"><table><tr><th>Player</th><th>Fixtures</th><th>Pts</th></tr>' +
       w.team.xi.concat(w.team.bench).map((p,k) => '<tr><td class="who">' + (k >= 11 ? 'Bench · ' : '') + esc(p.name) +
       (p === w.captain ? ' (C)' : '') + '</td><td>' + esc(fixtures(p)) + '</td><td>' + r1(p.x[index]) + '</td></tr>').join('') +
@@ -251,6 +255,17 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
   };
   el('add-move').onclick = () => commit(add(index,[+out.value,+into.value], staged));
   el('clear-week').onclick = () => commit(edit(index,w => { w.groups = []; w.chip = 'none'; }));
+  const load = el('apply-timing');
+  if (load) load.onclick = () => {
+    const plan=copy(result.plan);
+    D.suggestedPlan.forEach((w,i)=>{plan[i]=w;});
+    index=0;
+    horizon.value=length=max;
+    if (commit(plan)) {
+      el('t-plan').checked=true;
+      el('scenarios').scrollIntoView({block:'start'});
+    }
+  };
   el('reset-plan').onclick = () => commit(engine.empty());
   el('undo-plan').onclick = () => { if (undo.length) commit(undo.pop(), false); };
   el('undo-locked').onclick = el('undo-plan').onclick;

@@ -65,19 +65,27 @@ function snapshot(ctx, players, now) {
   if (ctx.data.fixtures.some(f => f.event === ctx.next.id && f.started))
     return { reason: 'A match has already started. No new forecast saved.' };
   const rows = [];
+  const controls = {};
   for (const p of players) {
     const matches = ctx.data.histories[p.id];
     if (!matches?.length || ctx.health.issues[p.id] || !Number.isFinite(p.xNext)) continue;
     // A fixed, contemporaneous comparator on the very same players.
     const last = matches.slice().sort((a,b) => b.round - a.round || b.fixture - a.fixture).slice(0,5);
     const baseline = last.reduce((s,m) => s + m.total_points, 0) / last.length * p.fixtures[0].list.length;
-    if (Number.isFinite(baseline)) rows.push([p.id, +p.xNext.toFixed(4), +baseline.toFixed(4)]);
+    if (Number.isFinite(baseline)) {
+      rows.push([p.id, +p.xNext.toFixed(4), +baseline.toFixed(4)]);
+      if (Number.isFinite(p.noOdds)) controls[p.id] = +p.noOdds.toFixed(4);
+    }
   }
   if (!rows.length || !ctx.data.fixtures.some(f => f.event === ctx.next.id))
     return { reason: 'Insufficient inputs. No new forecast saved.' };
+  // The first run of each type is immutable. Early previews can't crowd
+  // out a forecast made once the previous gameweek has settled.
+  const close = ctx.cfg?.closeHours;
+  const window = close ? (deadline-now <= close*36e5 ? '-close' : '-early') : '';
   return { season: ctx.season, gw: ctx.next.id, deadline: ctx.next.deadline_time,
-    created: new Date(now).toISOString(), version: ctx.version, health: {
-      ...ctx.health, issues: undefined, odds: ctx.oddsCount, currentFinished: ctx.current.finished,
+    created: new Date(now).toISOString(), version: ctx.version + window, controls: Object.keys(controls).length ? controls : undefined, health: {
+      ...ctx.health, issues: undefined, odds: ctx.oddsCount, scorers: ctx.scorerCount, currentFinished: ctx.current.finished,
     }, rows };
 }
 
@@ -146,7 +154,13 @@ async function archive(dir, season, events, getJson, forecast) {
       const score = metrics(saved.rows, points);
       if (!score || score.n !== saved.rows.length)
         warnings.push('GW' + gw + ' has ' + (score?.n || 0) + '/' + saved.rows.length + ' results. Missing scores excluded.');
-      if (score) scores.push({ ...score, gw, version: saved.version, created: saved.created });
+      if (score) {
+        const paired = saved.rows.filter(([id])=>Number.isFinite(saved.controls?.[id]));
+        const withOdds = metrics(paired,points);
+        const noOdds = metrics(paired.map(([id,,naive])=>[id,saved.controls[id],naive]),points);
+        scores.push({ ...score, gw, version:saved.version, created:saved.created,
+          paired: withOdds && { n:withOdds.n, mae:withOdds.mae, noOdds:noOdds.mae } });
+      }
     }
   }
   return { status, warnings, scores: scores.sort((a,b) => b.gw - a.gw || b.created.localeCompare(a.created)) };

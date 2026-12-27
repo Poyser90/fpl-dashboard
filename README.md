@@ -5,7 +5,7 @@ public FPL data for team 5798790 and writes `dashboard.html`.
 
 ## Run it
 
-Keep `fpl.js`, `planner.js`, `planner-ui.js`, `forecasts.js` and `run.bat` together, then either:
+Keep all the JavaScript files beside `run.bat`, including `outlook.js`, `decision-ui.js` and `chip-timing.js`. Then either:
 
 - double-click `run.bat` (builds the page and opens it), or
 - in a terminal in that folder: `node fpl.js`, then open `dashboard.html`.
@@ -79,8 +79,21 @@ using FPL's own points values (read from the API, so a rule change is picked up)
 | Defensive contributions | how often he reaches the 10 (DEF) or 12 (MID/FWD) action threshold in a full game |
 | Bonus, cards | how often he has earned them |
 
-That is multiplied by **availability** (FPL's chance-of-playing flag; a doubt of 50% or
-better is assumed to clear after the next gameweek).
+**Minutes and availability.** The minutes model learns how often apparent regulars
+miss 60 minutes. At each forecast distance, it compares past predictions with later
+results already available. Separate groups cover keepers and outfield players with
+80–99% and 100% estimates. A 30-observation prior limits the influence of small samples.
+The model adjusts short appearances and expected minutes alongside the 60+ probability.
+The minutes column is conditional on fitness.
+
+The published FPL flag applies to the first fixture. For later fixtures, including
+the second leg of a double, the model reads dated bans, ineligibility and expected
+injury returns from FPL news. It allows a return on the listed day and assumes at
+least 75% availability during the first seven days after an injury return. Up to
+four trailing missed games are set aside when estimating the role of a returning
+player with a dated absence. Without a return date, doubts of 50% or better clear
+after the next gameweek. More serious flags persist. Check these estimates against
+team news.
 
 **Player rates come in three layers**, so neither a hot streak nor one bad month fools it:
 
@@ -94,51 +107,64 @@ better is assumed to clear after the next gameweek).
 half-blended with real goals, and pulled towards average while few games are played.
 FPL's own team-strength numbers are empty this season, so they are not used.
 
-**Eleven and captain**: the best legal formation by next-gameweek projection. Captain,
-vice and the "close behind" list are ranked by an upside-weighted score: floor points
-(appearance, clean sheet, goals conceded, saves, defensive contributions and cards) count
-at face value, while goals, assists and bonus are multiplied by `captain.upsideWeight`
-(1.25 by default) so high-ceiling attackers beat floor-heavy defenders on a similar
-average. Displayed projections stay plain expected points.
+### Captain selection
 
-**Transfers**: every one- and two-player swap you can afford is scored by the change in
-whole-squad value over the next 5 gameweeks (starters + captain's extra + bench players
-at 0.3 of a starter) plus a small credit for extra bank freed (`transfers.moneyValue`, 0.5
-points per £1m by default, capped at `transfers.moneyValueCap` = £3.0m so hoarding cash
-can't win). A transfer is never recommended purely to free cash: the player-projection
-part alone must be at least `transfers.minPlayerGain` (-0.5 points by default). Buys must
-play 60+ minutes at least 65% of the time, have a 75% chance of playing and at least 3
-matches this season, so a non-playing budget filler can never be suggested. A move is
-only recommended if it gains 1.5 points or more; otherwise the advice is to save the
-transfer. Extra transfers beyond your free ones cost 4 points.
+The best legal XI is chosen on projected points. Under **Compare captains**, tap any
+of the four leading starters to inspect their points distribution before doubling.
+A blank means 2 points or fewer, including no appearance. The upper estimate is the
+90th percentile. Players can score more.
 
-**Chips**: availability for each half-season set (`GW1–19` and `GW20–38`) is read from
-FPL's chip windows (`bootstrap-static/`) and your chip history (`entry/{id}/history/`).
-Every chip is measured against normal play (after any recommended free transfers, and
-crediting any pending hit that Wildcard or Free Hit would wipe), using exact selling prices
-when keeping existing players:
+The model combines discrete probabilities for no appearance, short and long games,
+goals, assists, defensive points, clean sheets, goals conceded, saves, cards and
+bonus. Higher-scoring outcomes are more likely to receive bonus, while the mean
+bonus stays fixed. The calculation sums the possible scores directly, so it is
+repeatable. Double fixtures are treated independently. The model omits rare events
+such as penalty saves and red cards. Treat small probabilities as estimates.
 
-- **Triple Captain**: recommends your highest upside-weighted starter if he clears
-  `chips.tripleCaptainMinPoints` (7.0 pts) when no Double Gameweeks are expected before
-  expiry, or `chips.tripleCaptainDgwMinPoints` (11.0 pts) when a Double Gameweek is
-  scheduled, postponed (`event: null`) fixtures exist, or it is Set 2 up to
-  `chips.assumeDgwUntilGw` (GW33) — and holds back if a reachable player projects at
-  least `chips.tripleCaptainHorizonMargin` (0.3 pts) higher in a later gameweek on the
-  horizon before the chip expires.
-- **Bench Boost**: triggers when all four bench players are at least 75% available and
-  project at least `chips.benchBoostMinPoints` (16.0 pts) combined.
-- **Free Hit**: picks the best legal starting XI + captain for the next gameweek only
-  (ignoring bench quality rules and using cheapest legal bench fodder unless spare cash
-  remains). Triggers when it gains at least `chips.freeHitMinGain` (+10.0 pts) this week
-  while your normal squad's future weeks (`GW+1..GW+4`) stay within
-  `chips.wildcardMinFuturePerGw` (4.5 pts/GW) of a Wildcard (or Wildcard is already used).
-- **Wildcard**: picks the optimal 15-man squad over the full 5-gameweek weighted horizon
-  with full bench quality and rotation rules. Triggers when it gains at least
-  `chips.wildcardMinGain` (+18.0 weighted pts, scaled near GW38) and at least
-  `chips.wildcardMinFuturePerGw` (4.5 pts/GW) over your normal squad in future weeks.
-- **Window expiry**: if available chips in the current half-season equal or exceed the
-  gameweeks remaining before expiry (GW19 or GW38), it recommends the highest-upside
-  remaining chip so nothing goes unused.
+The ranking adds 0.25 times the sum of attacking points (goals, assists and bonus)
+and 5 times the combined probabilities of 10+ and 15+ to expected points. A 15+
+score contributes to both thresholds by design. Set **captain.upsideWeight** to 1
+for straight expected points or **captain.haulWeight** to 0 for the previous
+attacking preference. Every transfer, chip and planner total includes only the
+selected captain's actual projected extra points.
+
+### Transfer timing
+
+The search tests singles and pairs from a shortlist of regulars, keeping a few
+strong candidates at each price level. It scores the weekly XI, captain, 30% of
+outfield bench points and 5% of reserve keeper points. The default five weights
+are 1, 0.8, 0.65, 0.5 and 0.4. Freeing cash earns 0.5 points per £1m up to £3m.
+The player gain must be positive. The usual minimum net gain is 1.5 points.
+The second move must also improve sufficiently on an eligible single. An extra
+transfer costs four points.
+
+**Now vs next week** compares making exactly those moves now with waiting one week.
+It includes the difference in hits and this week's XI and captain, with prices
+fixed. The later squads are identical. A move has to beat waiting by 0.75 points
+to justify spending the transfer early. That hurdle drops to zero at the banked
+transfer cap and is skipped on a one-week horizon. This preference can favour a
+move with a slightly smaller long-term gain. The planner uses plain totals.
+
+### Chip timing
+
+The model reads each active chip window and previous uses from FPL. It shows
+individual gains for each eligible date in the forecast horizon. Each comparison
+replays the same normal plan, including the recommended transfer or pair, hits
+and prices. A Free Hit restores the previous squad and delays the regular move
+where possible. A Wildcard keeps the changes. Both preserve banked transfers.
+
+When the expiry falls within the horizon, the model searches dates in combination,
+allows one chip per week and maximises net planner points. It can skip a chip that
+adds nothing. The best combination may differ from the best standalone dates. Use
+**Load suggested plan** to replace the displayed weeks and inspect the moves. Undo
+restores the previous plan. Selecting a chip pill only previews the first week.
+
+For windows extending beyond the horizon, the model retains its reserve thresholds
+and checks for better dates within view. Triple Captain requires 7 points or 11
+when doubles are expected. Bench Boost requires 16 points from four fit reserves.
+Free Hit requires 10 extra points. Wildcard requires 18 weighted points and a future
+advantage of 4.5 points per week. Squad searches use shortlists and iterative swaps,
+so a better squad can exist. Unknown future transfers and price changes are excluded.
 
 ## The page
 
@@ -234,12 +260,18 @@ replay errors, grouped by position and projected whole-point band. With fewer th
 50 comparisons the estimate falls back to the whole position, then no range.
 These are historical spreads, with no guarantee of future coverage.
 
-Every build made before the deadline saves the first forecast per season, GW
-and model version under `forecasts/<season>/`. A later run cannot overwrite it.
+Before the deadline, the first forecast for each model and odds combination is
+saved twice if the tool runs in both windows. The first **early** build and the
+first **close** build in the final six hours are stored separately. Both are
+immutable. Existing archives remain readable. If bookmaker inputs are available,
+the build also forecasts the affected players without prices, using identical
+inputs otherwise. The record compares the two on exactly those same players.
+This comparison uses no additional odds credits.
+
 Run `node fpl.js --archive-only` for a local snapshot and scoring without paid odds
 or a dashboard rewrite. Set `FPL_ARCHIVE_DIR` to change the storage location.
 The version includes `CONFIG.modelVersion`, a fingerprint of prediction settings
-and scoring, and an odds suffix when match prices are used. Bump `modelVersion`
+and scoring, plus match and scorer suffixes for the markets used. Bump `modelVersion`
 when changing prediction logic. Players with unreliable or absent match histories
 are omitted from the archive. Blank weeks are included.
 
@@ -252,28 +284,28 @@ the same players' last five match scores averaged and multiplied by fixtures
 scheduled at forecast time. Compare multiple weeks and check the sample sizes
 before interpreting differences as improvements.
 
-Run `node --test` for the offline planner and forecast tests.
+Run `node --test` for the offline model, planner, chip and forecast tests.
 
 ## Historical replay
 
 Every run replays this season's finished gameweeks (from gameweek 4), projecting each
 one from earlier match history. This retrospective check appears separately under How it works.
 
-When this version was built (gameweeks 4-10 of 2026/27, about 1,350 matches by regular
-starters):
+In a replay of 2026/27 GW4–16, the 2,412 regular-starter performances had these
+results. The five-week comparison used 1,719 overlapping windows beginning GW4–12.
+Both versions used earlier match results without historical injury flags or odds.
 
-- The 20 regular starters it rated highest each week averaged **4.8 points**, against
-  **3.2** for regular starters in general.
-- The correlation between projected and real scores was **0.28** (1 would be perfect).
-  That sounds low, but single FPL scores are mostly luck; the previous version of this
-  tool scored 0.23 on the same test.
+| Measure | v1 | v2 |
+|---|---:|---:|
+| Single-fixture mean absolute error | 2.41 | 2.35 |
+| Actual points for weekly top 20 | 4.83 | 4.75 |
+| Weighted five-week mean absolute error | 4.82 | 4.67 |
+| Weighted five-week top 20 forecast | 16.66 | 14.78 |
+| Weighted five-week top 20 actual | 13.15 | 13.35 |
 
-One judgement call to know about: a version that ignores last season and pulls every
-player hard towards his position's average scored very slightly higher in the replay
-(0.29). The difference was well within the noise, and that version rates elite players
-as close to average, for example suggesting Haaland be sold for a £5.7m forward. So the
-tool uses last season by default. To compare yourself, set `form.useLastSeason` to
-`false`, run it, and look at the replay figures under How it works.
+This sample informed development. The replay is retrospective and windows overlap.
+The prospective forecast record is the better way to judge new settings over time.
+The page also reports how often 10+ and 15+ scores occurred against estimates.
 
 ## What to distrust
 
@@ -295,6 +327,10 @@ Edit the `CONFIG` block at the top of `fpl.js`, save, then run again. The replay
 | Setting | Effect |
 |---|---|
 | `horizonWeights` | how many gameweeks ahead and how much each counts. `[1]` = next gameweek only |
+| `minutes.enabled` | use rolling corrections to high starting estimates |
+| `minutes.prior` | observations of zero error added per role and lead time |
+| `minutes.returnChance` | minimum availability for the first week after a dated injury return |
+| `closeHours` | length of the separate pre-deadline forecast window in hours |
 | `form.decay` | lower reacts faster to recent form; 1 treats every match the same |
 | `form.seasonWeight` | higher trusts his whole season over his last few games |
 | `form.lastSeasonWeight` | higher trusts last season more |
@@ -305,6 +341,8 @@ Edit the `CONFIG` block at the top of `fpl.js`, save, then run again. The replay
 | `teams.fixtureStrength` | 0 ignores who the opponent is, 1 takes it at face value |
 | `bench.outfieldWeight` | how much bench quality matters. Raise for a stronger bench, 0.1 for a typical approach |
 | `captain.upsideWeight` | multiplier on goals, assists and bonus when ranking captain candidates (1 = plain expected points) |
+| `captain.haulWeight` | extra ranking weight for 10+ and 15+ outcomes inside the upside adjustment |
+| `transfers.rollValue` | minimum net advantage over delaying the same move by one week |
 | `transfers.minStartChance` | the "regular starter" bar for buys |
 | `transfers.minGain` | how big a gain justifies using a transfer |
 | `transfers.moneyValue` | points credited per £1m of extra bank freed over the horizon (0 = ignore bank freed) |
@@ -313,7 +351,7 @@ Edit the `CONFIG` block at the top of `fpl.js`, save, then run again. The replay
 | `transfers.defaultView` | which transfer view the page opens on: `ALL`, `GKP`, `DEF`, `MID`, `FWD` |
 | `chips.tripleCaptainMinPoints` | plain expected points bar for Triple Captain when no DGWs are expected before expiry |
 | `chips.tripleCaptainDgwMinPoints` | plain expected points bar for Triple Captain while DGWs are scheduled or expected |
-| `chips.tripleCaptainHorizonMargin` | hold back Triple Captain if a reachable future player on the horizon beats this week by this many points |
+| `chips.timingMargin` | delay a chip if a later opportunity is this much better while expiry is outside the horizon |
 | `chips.assumeDgwUntilGw` | hold out for the DGW Triple Captain bar up to this GW in Set 2 even before DGWs are confirmed |
 | `chips.benchBoostMinPoints` | combined expected points across 4 fit bench players to recommend Bench Boost |
 | `chips.freeHitMinGain` | 1-week XI + captain gain required to recommend Free Hit |

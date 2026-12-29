@@ -17,6 +17,8 @@
 const { compareChipDates } = require('./chip-timing');
 const outlook = require('./outlook');
 const decisions = require('./decision-ui');
+const { fetchForecastCheck } = require('./forecast-check');
+const { forecastPanel } = require('./forecast-panel');
 const plannerPage = require('./planner-ui');
 const { createPlanner } = require('./planner');
 const { inspectData, errorBands, snapshot, archive } = require('./forecasts');
@@ -24,7 +26,7 @@ const path = require('node:path');
 const archiveDir = process.env.FPL_ARCHIVE_DIR || path.join(__dirname, 'forecasts');
 
 const CONFIG = {
-  modelVersion: '2', // bump when changing the prediction algorithm
+  modelVersion: '3', // bump when changing the prediction algorithm
   staleHours: 24,
   closeHours: 6,
   teamId: 5798790,
@@ -43,7 +45,9 @@ const CONFIG = {
   // First number = next gameweek. Add or remove numbers to change the horizon.
   horizonWeights: [1, 0.8, 0.65, 0.5, 0.4],
 
-  minutes: { enabled: true, prior: 30, returnChance: 0.75 },
+  minutes: { enabled: true, prior: 30, returnChance: 0.75, cameoWeight: 0.25 },
+  // Independent checks for this deadline only. Never blended into the forecast.
+  comparison: { enabled: true, pointsGap: 0.75, minutesGap: 15 },
   form: {
     // Each player is judged in three layers: his record last season -> his record
     // this season -> his recent form. The numbers say how much each layer counts.
@@ -52,6 +56,8 @@ const CONFIG = {
     decay: 0.6,
     // Matches' worth of his whole-season rate mixed into his recent form.
     seasonWeight: 6,
+    // Weight assigned to bonus from comparable performances in this fixture.
+    bonusFixtureWeight: 0.5,
     // Matches' worth of last season's rate mixed into this season's.
     lastSeasonWeight: 15,
     // For players with no Premier League minutes last season: matches' worth of
@@ -339,7 +345,10 @@ function fixtureOutlook(teamInfo, cfg, team, opp, home, oddsGoals) {
 // League-wide averages per position: what an unknown player is assumed to be like.
 function positionAverages(data, cfg, beforeRound) {
   const acc = {};
-  Object.values(POS).forEach((p) => { acc[p] = { nineties: 0, xg: 0, xa: 0, saves: 0, full: 0, dc: 0, bonus: 0, played: 0, yellow: 0 }; });
+  Object.values(POS).forEach((p) => {
+    const returns = Object.fromEntries(['goal', 'assist', 'clean', 'other'].map(key => [key, { games: 0, bonus: 0 }]));
+    acc[p] = { nineties: 0, xg: 0, xa: 0, saves: 0, full: 0, dc: 0, bonus: 0, played: 0, yellow: 0, returns };
+  });
   Object.entries(data.histories).forEach(([id, rows]) => {
     const e = data.elements.get(Number(id));
     if (!e) return;
@@ -348,14 +357,30 @@ function positionAverages(data, cfg, beforeRound) {
       if (m.round >= beforeRound || m.minutes === 0) return;
       a.nineties += Math.min(m.minutes, 90) / 90; a.xg += num(m.expected_goals); a.xa += num(m.expected_assists); a.saves += m.saves;
       a.played++; a.yellow += m.yellow_cards;
-      if (m.minutes >= 60) { a.full++; a.bonus += m.bonus; if (need && m.defensive_contribution >= need) a.dc++; }
+      if (m.minutes >= 60) {
+        a.full++; a.bonus += m.bonus;
+        if (need && m.defensive_contribution >= need) a.dc++;
+        // Count each appearance once, even one with both a goal and an assist.
+        const key = pos !== 'GKP' && m.goals_scored > 0 ? 'goal'
+          : pos !== 'GKP' && m.assists > 0 ? 'assist'
+          : (pos === 'GKP' || pos === 'DEF') && m.clean_sheets > 0 ? 'clean' : 'other';
+        a.returns[key].games++;
+        a.returns[key].bonus += m.bonus;
+      }
     });
   });
   const out = {};
   Object.entries(acc).forEach(([pos, a]) => {
+    // Anchor sparse groups to the position average, especially early in the season.
+    const bonus60 = a.full ? a.bonus / a.full : 0;
+    const prior = cfg.form.averageWeight;
+    const bonusByReturn = {};
+    for (const [key, group] of Object.entries(a.returns)) {
+      bonusByReturn[key] = group.games ? (group.bonus + prior * bonus60) / (group.games + prior) : bonus60;
+    }
     out[pos] = {
       xg90: a.nineties ? a.xg / a.nineties : 0, xa90: a.nineties ? a.xa / a.nineties : 0, saves90: a.nineties ? a.saves / a.nineties : 0,
-      dcRate: a.full ? a.dc / a.full : 0, bonus60: a.full ? a.bonus / a.full : 0, yellowRate: a.played ? a.yellow / a.played : 0,
+      dcRate: a.full ? a.dc / a.full : 0, bonus60, bonusByReturn, yellowRate: a.played ? a.yellow / a.played : 0,
     };
   });
   return out;
@@ -451,8 +476,18 @@ function playerRates(e, rows, seasons, lastSeason, posAverage, cfg, beforeRound,
     for (let i=0; i<4 && eligible.at(-1)?.minutes === 0; i++) eligible.pop();
   }
   const mins = tally();
+  // Only relax the last interruption in a run of starts once a return has
+  // actually happened. FPL's current news can't tell us why a player missed
+  // an earlier start. Repeated spells on the bench still count in full.
+  const fullStart = m => m.starts === 1 && m.minutes >= 60;
+  const lastBreak = eligible.findLastIndex(m => !fullStart(m));
+  const sub = eligible[lastBreak];
+  const cameoWeight = clamp(cfg.minutes?.cameoWeight ?? 1, 0, 1);
+  const cameo = cameoWeight < 1 && lastBreak >= 5 && lastBreak < eligible.length - 1 &&
+    sub.starts === 0 && sub.minutes > 0 && sub.minutes < 60 &&
+    eligible.slice(lastBreak - 5, lastBreak).every(fullStart);
   eligible.forEach((m, i) => {
-    const w = Math.pow(cfg.form.decay, eligible.length - 1 - i);
+    const w = Math.pow(cfg.form.decay, eligible.length - 1 - i) * (cameo && i === lastBreak ? cameoWeight : 1);
     mins.weight += w;
     mins.nineties += w * Math.min(m.minutes, 90) / 90;
     if (m.minutes >= 60) mins.full += w;
@@ -470,16 +505,19 @@ function playerRates(e, rows, seasons, lastSeason, posAverage, cfg, beforeRound,
   };
   return {
     matches: matches.length,
+    cameoRound: cameo ? sub.round : null,
     hasLastSeason: !!last,
     p60: mins.weight ? mins.full / mins.weight : 0,           // chance he plays 60+ minutes
     pShort: mins.weight ? mins.short / mins.weight : 0,       // chance he plays 1-59 minutes
-    pPlay: mins.weight ? (mins.full + mins.short) / mins.weight : 0,
+    pPlay: mins.weight ? Math.min(1, (mins.full + mins.short) / mins.weight) : 0,
     mins90: mins.weight ? mins.nineties / mins.weight : 0,    // expected share of 90 minutes
     xg90: layered('xg90', 'xg', 'nineties'),
     xa90: layered('xa90', 'xa', 'nineties'),
     saves90: layered('saves90', 'saves', 'nineties'),
     dcRate: layered('dcRate', 'dc', 'full'),        // chance of defensive contribution points when he plays 60+
     bonus60: layered('bonus60', 'bonus', 'full'),
+    bonusByReturn: posAverage.bonusByReturn,
+    bonusFixtureWeight: cfg.form.bonusFixtureWeight,
     yellowRate: layered('yellowRate', 'yellow', 'played'),
   };
 }
@@ -493,6 +531,24 @@ function savePoints(r, look) {
   return r.p60 * expectedPerBlock(rate*fullTime, 3) + r.pShort * expectedPerBlock(rate*shortTime, 3);
 }
 
+// Estimate the bonus in a 60+ appearance. Mix personal form with the position's
+// bonus in each mutually exclusive outcome, using this fixture's scoring odds.
+function fixtureBonus(r, pos, look, goals, assists) {
+  const personal = clamp(r.bonus60, 0, 3);
+  const rates = r.bonusByReturn;
+  if (!r.p60 || !rates || !r.bonusFixtureWeight) return r.p60 * personal;
+  const { fullTime, shortTime } = outlook.playTime(r);
+  const scale = fullTime / (r.p60 * fullTime + r.pShort * shortTime);
+  const noGoal = pos === 'GKP' ? 1 : Math.exp(-goals * scale);
+  const noAssist = pos === 'GKP' ? 1 : Math.exp(-assists * scale);
+  const clean = pos === 'GKP' || pos === 'DEF' ? Math.exp(-look.goalsAgainst) : 0;
+  const withoutAttack = clean * rates.clean + (1 - clean) * rates.other;
+  const fixture = (1 - noGoal) * rates.goal
+    + noGoal * ((1 - noAssist) * rates.assist + noAssist * withoutAttack);
+  const weight = clamp(r.bonusFixtureWeight, 0, 1);
+  return r.p60 * clamp((1 - weight) * personal + weight * fixture, 0, 3);
+}
+
 function fixturePoints(r, pos, sc, look, scorer) {
   let goalsInMatch = r.xg90 * r.mins90 * look.attackFactor;   // the model's expected goals for him
   if (scorer && r.pPlay > 0) {
@@ -500,15 +556,16 @@ function fixturePoints(r, pos, sc, look, scorer) {
     const modelPerAppearance = goalsInMatch / r.pPlay;
     goalsInMatch = r.pPlay * ((1 - scorer.weight) * modelPerAppearance + scorer.weight * scorer.goalsPerAppearance);
   }
+  const assistsInMatch = r.xa90 * r.mins90 * look.attackFactor;
   const parts = {
     appearance: r.p60 * sc.long_play + r.pShort * sc.short_play,
     goals: goalsInMatch * sc.goals_scored[pos],
-    assists: r.xa90 * r.mins90 * look.attackFactor * sc.assists,
+    assists: assistsInMatch * sc.assists,
     cleanSheet: r.p60 * Math.exp(-look.goalsAgainst) * sc.clean_sheets[pos],
     conceded: r.p60 * expectedPerBlock(look.goalsAgainst, 2) * sc.goals_conceded[pos],
     saves: pos === 'GKP' ? savePoints(r, look) * sc.saves : 0,
     defensive: r.p60 * r.dcRate * sc.defensive_contribution[pos],
-    bonus: r.p60 * clamp(r.bonus60,0,3),
+    bonus: fixtureBonus(r, pos, look, goalsInMatch, assistsInMatch),
     cards: r.pPlay * r.yellowRate * sc.yellow_cards,
   };
   return { parts, total: sum(Object.values(parts)) };
@@ -1272,12 +1329,11 @@ function weekSquadValue(ctx, squad, i) {
   return team.total + cap + bench;
 }
 
-// One-week Free Hit optimizer: maximises GW+0 XI + captain points across all legal
-// formations, ignoring bench quality rules (filling the bench with cheapest legal
-// players, then spending only leftover cash on bench upgrades).
+// Search every formation for XI + captain points. Only after selecting the XI
+// do we use the remaining budget to optimise the four reserves together.
 function buildFreeHitSquad(ctx, squad, candidates) {
   const { owned, total: totalBudget, cost: effCost } = chipBudget(ctx);
-  const allBuyable = squad.filter((p) => buyable(ctx, p)).concat(candidates);
+  const allBuyable = squad.concat(candidates).filter(p => buyable(ctx, p));
   const buyByPos = { GKP: [], DEF: [], MID: [], FWD: [] };
   allBuyable.forEach((p) => buyByPos[p.pos].push(p));
   if (buyByPos.GKP.length < 1 || buyByPos.DEF.length < 3 || buyByPos.MID.length < 2 || buyByPos.FWD.length < 1) return null;
@@ -1311,53 +1367,77 @@ function buildFreeHitSquad(ctx, squad, candidates) {
     if (!nextPool[p.pos].includes(p)) nextPool[p.pos].push(p);
   });
 
+  const regular = new Set(allBuyable.filter(p => p.pos !== 'GKP' && p.xNext > 0).map(p => p.id));
+  const cover = p => regular.has(p.id) ? 1 : 0;
+  const reservePoints = p => p.xNext * (p.pos === 'GKP' ? 0.05 : 1);
+
   function fillBench(xi, remBudget, upgrade) {
     const counts = { GKP: 2, DEF: 5, MID: 5, FWD: 3 };
     xi.forEach((p) => { counts[p.pos]--; });
     const used = new Set(xi.map((p) => p.id));
     const clubs = clubCounts(xi);
-    const bench = [];
-    for (const pos of ['GKP', 'DEF', 'MID', 'FWD']) {
-      for (const p of cheapPool[pos]) {
-        if (bench.filter((x) => x.pos === pos).length >= counts[pos]) break;
-        if (used.has(p.id) || (clubs[p.team] || 0) >= ctx.teamLimit) continue;
-        bench.push(p);
-        used.add(p.id);
-        clubs[p.team] = (clubs[p.team] || 0) + 1;
+    const slots = ['DEF', 'MID', 'FWD', 'GKP'].flatMap(pos => Array(counts[pos]).fill(pos));
+    const pool = upgrade ? {} : cheapPool;
+    const minCost = [0, 0, 0, 0, 0], maxPoints = [0, 0, 0, 0, 0], maxCover = [0, 0, 0, 0, 0];
+    // Optimistic bounds ignore competing for the same player or club slot.
+    // During the XI search we only need one feasible completion, cheapest first.
+    for (let i = 3; i >= 0; i--) {
+      const pos = slots[i];
+      if (upgrade && !pool[pos]) {
+        // The planner picks its XI again from all 15. Don't let a speculative
+        // reserve bypass the starting filters or change captain via a new formation.
+        const maxBenched = { GKP: 1, DEF: 2, MID: 3, FWD: 2 };
+        const replaceable = xi.filter(p => pos === p.pos || (pos !== 'GKP' && counts[p.pos] < maxBenched[p.pos]));
+        const ceiling = Math.min(...replaceable.map(p => p.xNext));
+        pool[pos] = cheapPool[pos].filter(p => !used.has(p.id) && p.xNext <= ceiling && (clubs[p.team] || 0) < ctx.teamLimit)
+          .sort((a,b) => cover(b) - cover(a) || b.xNext - a.xNext || effCost(a) - effCost(b));
       }
-      if (bench.filter((x) => x.pos === pos).length < counts[pos]) return null;
+      if (!pool[pos].length) return null;
+      minCost[i] = minCost[i + 1] + effCost(cheapPool[pos][0]);
+      if (upgrade) {
+        maxPoints[i] = maxPoints[i + 1] + Math.max(...pool[pos].map(reservePoints));
+        maxCover[i] = maxCover[i + 1] + cover(pool[pos][0]);
+      }
     }
-    let cost = sum(bench.map(effCost));
-    if (cost > remBudget) return null;
-    if (!upgrade) return { bench, benchCost: cost };
+    if (remBudget < minCost[0]) return null;
 
-    let improved = true;
-    while (improved) {
-      improved = false;
-      for (let i = 0; i < bench.length; i++) {
-        const cur = bench[i];
-        const w = cur.pos === 'GKP' ? 0.05 : 1;
-        let best = null;
-        for (const cand of nextPool[cur.pos]) {
-          if (used.has(cand.id)) continue;
-          const nc = cost - effCost(cur) + effCost(cand);
-          if (nc > remBudget) continue;
-          if (cand.team !== cur.team && (clubs[cand.team] || 0) >= ctx.teamLimit) continue;
-          const gain = (cand.xNext - cur.xNext) * w;
-          if (cand.xNext > cur.xNext + 1e-6 && (!best || gain > best.gain)) best = { cand, nc, gain };
+    const bench = [];
+    let best = null;
+    function search(i, from, cost, regulars, points) {
+      const pos = slots[i], options = pool[pos];
+      for (let j = from; j < options.length; j++) {
+        const p = options[j], nextCost = cost + effCost(p);
+        if (nextCost + minCost[i + 1] > remBudget) {
+          if (!upgrade) break;
+          continue;
         }
-        if (best) {
-          used.delete(cur.id);
-          used.add(best.cand.id);
-          clubs[cur.team]--;
-          clubs[best.cand.team] = (clubs[best.cand.team] || 0) + 1;
-          bench[i] = best.cand;
-          cost = best.nc;
-          improved = true;
+        if (used.has(p.id) || (clubs[p.team] || 0) >= ctx.teamLimit) continue;
+        const n = regulars + cover(p), score = points + reservePoints(p);
+        // The keeper is last. Maximise outfield cover first, then weighted
+        // points across all four places, then leave any surplus in the bank.
+        const possible = n + maxCover[i + 1];
+        if (best && (possible < best.regulars ||
+            (possible === best.regulars && score + maxPoints[i + 1] < best.points - 1e-9))) break;
+        if (pos === 'GKP') {
+          if (!best || n > best.regulars || score > best.points + 1e-9 ||
+              (Math.abs(score - best.points) < 1e-9 && nextCost < best.benchCost)) {
+            // Equal projections can still change the planner's XI on a tie.
+            if (upgrade && bestEleven([...xi, ...bench, p], 0).xi.some(q => !used.has(q.id))) continue;
+            best = { bench: [...bench,p], benchCost: nextCost, regulars: n, points: score };
+          }
+          break; // First affordable keeper is best for this outfield combination.
         }
+        bench.push(p);
+        clubs[p.team] = (clubs[p.team] || 0) + 1;
+        // Same-position choices use increasing indices, avoiding duplicate picks and permutations.
+        search(i + 1, slots[i + 1] === pos ? j + 1 : 0, nextCost, n, score);
+        clubs[p.team]--;
+        bench.pop();
+        if (!upgrade && best) return;
       }
     }
-    return { bench, benchCost: cost };
+    search(0, 0, 0, 0, 0);
+    return best;
   }
 
   const scoreXI = (arr) => {
@@ -1371,15 +1451,20 @@ function buildFreeHitSquad(ctx, squad, candidates) {
     return total + captain.xNext - 1e-7 * notOwned;
   };
 
+  // A cheap completion is enough to explore a seed. Keep intermediate XIs
+  // in case a later upgrade only fits with a reserve who would start.
+  const choices = new Map();
   function climbXI(seedXi) {
     const xi = seedXi.slice();
     const used = new Set(xi.map((p) => p.id));
     const clubs = clubCounts(xi);
     let xiCost = sum(xi.map(effCost));
-    if (!fillBench(xi, totalBudget - xiCost, false)) return null;
-    let curSc = scoreXI(xi), improved = true, steps = 0;
-    while (improved && steps < 40) {
-      improved = false; steps++;
+    if (!fillBench(xi, totalBudget - xiCost, false)) return;
+    let curSc = scoreXI(xi);
+    for (let step = 0; ; step++) {
+      const key = xi.map(p => p.id).sort((a,b) => a-b).join(',');
+      choices.set(key, { xi: xi.slice(), xiCost, sc: curSc });
+      if (step >= 40) return;
       let b1 = null;
       for (let i = 0; i < 11; i++) {
         const out = xi[i];
@@ -1397,7 +1482,7 @@ function buildFreeHitSquad(ctx, squad, candidates) {
       if (b1) {
         used.delete(b1.out.id); used.add(b1.inn.id);
         clubs[b1.out.team]--; clubs[b1.inn.team] = (clubs[b1.inn.team] || 0) + 1;
-        xi[b1.i] = b1.inn; xiCost = b1.nc; curSc = b1.sc; improved = true;
+        xi[b1.i] = b1.inn; xiCost = b1.nc; curSc = b1.sc;
         continue;
       }
       let b2 = null;
@@ -1420,18 +1505,15 @@ function buildFreeHitSquad(ctx, squad, candidates) {
           }
         }
       }
-      if (b2) {
-        used.delete(b2.o1.id); used.delete(b2.o2.id); used.add(b2.i1.id); used.add(b2.i2.id);
-        clubs[b2.o1.team]--; clubs[b2.o2.team]--;
-        clubs[b2.i1.team] = (clubs[b2.i1.team] || 0) + 1;
-        clubs[b2.i2.team] = (clubs[b2.i2.team] || 0) + 1;
-        xi[b2.i] = b2.i1; xi[b2.j] = b2.i2; xiCost = b2.nc; curSc = b2.sc; improved = true;
-      }
+      if (!b2) return;
+      used.delete(b2.o1.id); used.delete(b2.o2.id); used.add(b2.i1.id); used.add(b2.i2.id);
+      clubs[b2.o1.team]--; clubs[b2.o2.team]--;
+      clubs[b2.i1.team] = (clubs[b2.i1.team] || 0) + 1;
+      clubs[b2.i2.team] = (clubs[b2.i2.team] || 0) + 1;
+      xi[b2.i] = b2.i1; xi[b2.j] = b2.i2; xiCost = b2.nc; curSc = b2.sc;
     }
-    return { xi, xiCost, sc: curSc };
   }
 
-  let best = null;
   for (let d = 3; d <= 5; d++) for (let m = 2; m <= 5; m++) {
     const f = 10 - d - m;
     if (f < 1 || f > 3) continue;
@@ -1444,23 +1526,21 @@ function buildFreeHitSquad(ctx, squad, candidates) {
       if (!p) { ok1 = false; break; }
       seed1.push(p); used1.add(p.id); clubs1[p.team] = (clubs1[p.team] || 0) + 1;
     }
-    if (ok1) {
-      const r1 = climbXI(seed1);
-      if (r1 && (!best || r1.sc > best.sc)) best = r1;
-    }
+    if (ok1) climbXI(seed1);
 
     const sqBy = { GKP: [], DEF: [], MID: [], FWD: [] };
     squad.filter((p) => buyable(ctx, p)).sort((a, b) => b.xNext - a.xNext).forEach((p) => sqBy[p.pos].push(p));
     if (sqBy.GKP.length >= 1 && sqBy.DEF.length >= d && sqBy.MID.length >= m && sqBy.FWD.length >= f) {
       const seed2 = [sqBy.GKP[0], ...sqBy.DEF.slice(0, d), ...sqBy.MID.slice(0, m), ...sqBy.FWD.slice(0, f)];
-      const r2 = climbXI(seed2);
-      if (r2 && (!best || r2.sc > best.sc)) best = r2;
+      climbXI(seed2);
     }
   }
+  let best, fb;
+  for (const choice of [...choices.values()].sort((a,b) => b.sc - a.sc)) {
+    fb = fillBench(choice.xi, totalBudget - choice.xiCost, true);
+    if (fb) { best = choice; break; }
+  }
   if (!best) return null;
-
-  const fb = fillBench(best.xi, totalBudget - best.xiCost, true);
-  if (!fb) return null;
   const gkSub = fb.bench.find((p) => p.pos === 'GKP');
   const bench = [gkSub, ...fb.bench.filter((p) => p !== gkSub).sort((a, b) => b.xNext - a.xNext)].filter(Boolean);
   const fhSquad = [...best.xi, ...bench];
@@ -1907,7 +1987,7 @@ function inputCells(m, p) {
   const defence = p.pos === 'GKP' ? r1(r.saves90) + ' saves' : pct(r.dcRate);
   return '<td class="num">' + pct(r.p60) + ' <small>(' + r.matches + ')</small></td>' +
     '<td class="num">' + r2(r.xg90) + '</td><td class="num">' + r2(r.xa90) + '</td>' +
-    '<td class="num">' + defence + '</td><td class="num">' + r2(r.bonus60) + '</td>' +
+    '<td class="num">' + defence + '</td><td class="num">' + r2(p.nextParts.bonus || 0) + '</td>' +
     '<td' + flag + '>' + pct(p.avail) + '</td>' +
     '<td class="fxs">' + fixtureChips(p) + '</td>' +
     '<td class="num strong">' + r1(p.xNext) + '</td><td class="num strong">' + r1(p.xHorizon) + '</td>';
@@ -1916,7 +1996,7 @@ const INPUT_HEAD = '<th class="num" title="Chance he plays 60+ minutes, from rec
   '<th class="num" title="Expected goals per 90 minutes">xG/90</th>' +
   '<th class="num" title="Expected assists per 90 minutes">xA/90</th>' +
   '<th class="num" title="Outfield: how often he earns defensive contribution points in a full game. Keeper: saves per 90.">DC / saves</th>' +
-  '<th class="num" title="Bonus points per full game">Bonus</th>' +
+  '<th class="num" title="Expected bonus for the next gameweek, including minutes and fixture quality">GW bonus</th>' +
   '<th class="num" title="Chance of playing next gameweek, from the FPL injury flag">Avail</th>' +
   '<th>Fixtures (team goals for–against)</th>' +
   '<th class="num">Next GW</th><th class="num">Weighted</th>';
@@ -2059,6 +2139,9 @@ function benchBoostPane(m) {
 function freeHitPane(m) {
   const c = m.chips, fh = c.fh;
   if (!fh) return '';
+  const sales = sum(fh.outs.map(p => m.ctx.prices[p.id].sell));
+  const purchases = sum(fh.ins.map(p => p.cost));
+  const reserve = fh.bench.find(p => p.pos === 'GKP');
   return '<div class="chip-pane" data-pane="freehit" style="display:none">' +
     '<div class="planhead"><p class="kicker">Free Hit · GW' + m.ctx.next.id + ' only</p><p class="gain">' + signed(fh.gain) + ' pts</p></div>' +
     '<div class="chip-figs">' +
@@ -2066,9 +2149,13 @@ function freeHitPane(m) {
     '<div><b>' + r1(c.normalGw0) + '</b><span>Normal XI + C</span></div>' +
     '<div><b>' + signed(fh.gain) + '</b><span>1-GW gain</span></div>' +
     '<div><b>' + money(fh.left) + '</b><span>Bank left</span></div></div>' +
+    '<p class="small"><b>Draft budget</b> · ' + money(m.ctx.bank) + ' in the bank + ' + money(sales) +
+    ' in sales − ' + money(purchases) + ' in purchases = <b>' + money(fh.left) + ' left</b>. Retained players stay in place at no cost.</p>' +
     '<p class="small"><b>Kept (' + fh.kept.length + '):</b> ' + chipListNames(fh.kept, 15) + '.</p>' +
+    '<p class="small"><b>Sell (' + fh.outs.length + ')</b> · ' + (fh.outs.map(p => esc(p.name) + ' ' + money(m.ctx.prices[p.id].sell)).join(', ') || 'None') + '.</p>' +
     '<p class="small"><b>Brought in (' + fh.ins.length + '):</b> ' + fh.ins.map((p) => '<b>' + esc(p.name) + '</b> <small>(' + p.club + ' ' + p.pos + ' · ' + money(p.cost) + ' · ' + r1(p.xNext) + ')</small>').join(', ') + '.</p>' +
-    '<p class="small" style="color:#4A5878">Maximises GW' + m.ctx.next.id + ' starting XI + captain points only (bench quality rules ignored; cheapest legal bench used unless spare cash remains). Squad reverts next gameweek. The pitch and armband below now show the Free Hit team.</p></div>';
+    '<p class="small" style="color:#4A5878">The search prioritises the starting XI and captain, then regular outfield substitutes. It values reserve keeper points at 5% when comparing benches. Your squad reverts next gameweek.</p>' +
+    (reserve && !buyable(m.ctx, reserve) ? '<p class="small warn">Limited keeper cover · ' + esc(reserve.name) + ' may miss out.</p>' : '') + '</div>';
 }
 
 function wildcardPane(m) {
@@ -2128,10 +2215,13 @@ function chipsBox(m) {
     st.freehit.available ? freeHitPane(m) : '',
     st.wildcard.available ? wildcardPane(m) : '',
   ].join('');
+  const reviews = ['none', ...CHIP_KEYS.filter(key => st[key].available)]
+    .map(key => forecastPanel(m, key, bestEleven, esc)).join('');
 
   return '<section class="box chips-box" id="chips-box">' +
     '<div class="chips-head"><div><p class="kicker">Chips · ' + setLabel + ' · ' + weeksLeft + ' GW' + (weeksLeft === 1 ? '' : 's') + ' left</p><h2>Chip strategy</h2></div></div>' +
     '<div class="' + recCls + '"><p class="kicker">' + (c.recommended ? 'Soft chip recommendation' : 'Chip advice') + '</p><h3>' + esc(c.headline) + '</h3><p class="small">' + esc(c.verdict) + '</p></div>' +
+    reviews +
     decisions.timingPanel(m,signed,esc) +
     '<div class="chip-pills" role="group" aria-label="Preview a chip">' + pills + '</div>' +
     '<p class="small">Advice uses your original squad. The captain and pitch follow the selected chip. Free Hit and Wildcard replace this week’s moves. Undo restores them.</p><div id="chip-detail">' + panes + '</div></section>';
@@ -2246,13 +2336,15 @@ const COMPARE_SCRIPT = `
   }
 
   function syncChipUI() {
+    const review = activeChip === 'none' ? D.chips.recommended || 'none' : activeChip;
+    document.querySelectorAll('[data-review]').forEach(panel => { panel.hidden = panel.dataset.review !== review; });
     document.querySelectorAll('[data-chip]').forEach(function (btn) {
       var k = btn.getAttribute('data-chip');
       if (k === activeChip) btn.classList.add('active');
       else btn.classList.remove('active');
     });
     document.querySelectorAll('[data-pane]').forEach(function (pane) {
-      pane.style.display = pane.getAttribute('data-pane') === activeChip ? 'block' : 'none';
+      pane.style.display = pane.getAttribute('data-pane') === activeChip ? 'flex' : 'none';
     });
   }
 
@@ -2411,6 +2503,7 @@ function renderHtml(m) {
     if (p.issue) notes.push(esc(p.issue));
     if (p.range) notes.push('Typical range ' + p.range.join(' to '));
     if (p.news) notes.push(esc(p.news));
+    if (p.rates.cameoRound) notes.push('Reduced minutes weight for an isolated substitute appearance in GW' + p.rates.cameoRound);
     if (p.rates.matches === 0 && !ctx.health.issues[p.id]) notes.push('No Premier League matches yet this season, so the model has nothing to go on');
     else if (p.rates.matches && p.rates.p60 < cfg.lowStartFlag) notes.push('Rarely plays 60 minutes: not a reliable starter');
     const role = p === m.captain ? 'Captain' : p === m.vice ? 'Vice' : m.team.xi.includes(p) ? 'Start' : 'Bench';
@@ -2493,6 +2586,16 @@ details{margin:6px 0 8px;font-size:14px}summary{cursor:pointer;font-weight:600;m
 .chip-rec.active{background:#FDF2F4;border-left-color:#C8102E}
 .chip-rec h3{margin:0;font-family:Anton,Impact,sans-serif;font-weight:400;font-size:26px;text-transform:uppercase}
 .chip-rec p{margin:0}
+.forecast-check:not([hidden]){background:#F0F3F8;border-left:4px solid #0B1F4D;padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.forecast-check p,.forecast-check details{margin:0}
+.forecast-check details{min-width:0}
+.forecast-check summary:before{content:'＋';margin-right:6px}
+.forecast-check details[open] summary:before{content:'−'}
+.forecast-check .scroll{margin:10px 0;background:#FFF}
+.forecast-check .sub{margin-top:8px}
+.forecast-check a{color:#0B1F4D}
+.forecast-check .short-label{display:none}
+.check-gains{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;font-variant-numeric:tabular-nums}
 .chip-pills{display:flex;flex-wrap:wrap;gap:8px}
 .chip-pill{display:flex;flex-direction:column;align-items:flex-start;min-height:48px;padding:8px 14px;border:2px solid #0B1F4D;background:#FFF;color:#0B1F4D;cursor:pointer;text-align:left;font-family:inherit}
 .chip-pill .cp-name{font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px}
@@ -2543,6 +2646,11 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
   .line{gap:5px;flex-wrap:nowrap}.card{width:auto;flex:0 1 94px;min-width:0;padding:6px 3px 8px}
   .pn{font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.po{font-size:11px}.px{font-size:24px}
   .who small{display:block}
+  .forecast-check .short-label{display:inline}
+  .forecast-check .wide-label{display:none}
+  .forecast-check table.mini{min-width:100%;border-spacing:2px}
+  .forecast-check .mini td,.forecast-check .mini th{padding:5px 4px}
+  .forecast-check .mini th{font-size:11px;letter-spacing:0}
   .sect h2{font-size:32px}.nm{font-size:24px}
 }`;
 
@@ -2596,7 +2704,8 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
     '<p>' + trackRecord(ctx) + '</p><p>' + esc(ctx.odds.status) + (Object.keys(ctx.odds.goals).length ? ' The odds weightings (' + pct(cfg.odds.matchOddsWeight) + ' match odds, ' + pct(cfg.odds.goalscorerWeight) + ' goalscorer odds) are judgement, not tested on past gameweeks.' : '') + '</p></div>' +
     '<section style="display:flex;flex-direction:column;gap:12px"><div class="sect"><h2>Your squad and the inputs</h2></div><div class="scroll"><table class="mini"><tr><th>Role</th><th>Player</th><th>Club</th><th>Pos</th><th class="num">Price</th><th class="num">Sells for</th>' + INPUT_HEAD + '<th>Next GW points from</th></tr>' + squadRows + '</table></div></section>' +
     '<section><div class="sect"><h2>How the numbers are made</h2></div><ul class="how">' +
-    '<li><b>Minutes</b> use recent matches, excluding likely bans. High starting probabilities are adjusted using past errors at each forecast distance, with goalkeepers assessed separately. The current FPL flag applies first. Dated bans and injuries are checked per fixture. An injury return starts at ' + pct(cfg.minutes.returnChance) + ' availability for seven days.</li>' +
+    '<li><b>Minutes</b> use recent matches, excluding likely bans. After five starts of 60+ minutes, a single short substitute appearance receives ' + pct(cfg.minutes.cameoWeight) + ' of its usual weight once the player starts and plays 60+ again. Past errors help adjust high starting probabilities, with goalkeepers assessed separately. The current FPL flag applies first. Dated bans and injuries are checked per fixture. An injury return starts at ' + pct(cfg.minutes.returnChance) + ' availability for seven days.</li>' +
+    '<li><b>Bonus</b> combines the player’s own record with a fixture estimate weighted at ' + pct(cfg.form.bonusFixtureWeight) + '. The model looks at bonus earned by players in the same position when they score, assist or do neither. For defenders and keepers, clean sheets also matter.</li>' +
     '<li><b>Player rates</b> are built in three layers: ' + (cfg.form.useLastSeason ? 'his record last season (worth ' + cfg.form.lastSeasonWeight + ' matches; the position average for players new to the league), ' : 'the position average (worth ' + cfg.form.averageWeight + ' matches), ') + 'then this season\'s matches, then recent form.</li>' +
     '<li><b>Goals and assists</b>: his rates × usual minutes × how leaky the opponent is × home or away.</li>' +
     '<li><b>Team strength</b>: expected goals in every match this season, ' + pct(cfg.teams.realGoalsWeight) + ' blended with real goals.</li>' +
@@ -2621,7 +2730,7 @@ function seasonOf(boot) {
 
 async function run(overrides) {
   const cfg = Object.assign({}, CONFIG, overrides || {});
-  for (const key of ['captain','minutes','odds','transfers','chips','form','teams','bench']) {
+  for (const key of ['captain','minutes','odds','transfers','chips','form','teams','bench','comparison']) {
     if (overrides?.[key]) cfg[key]={...CONFIG[key],...overrides[key]};
   }
   log('Fetching your team and this season\'s data');
@@ -2640,6 +2749,12 @@ async function run(overrides) {
   if (positions !== '112222233333444') throw Error('Invalid squad positions. Refresh the FPL data.');
   const ids = base.boot.elements.filter((e) => e.minutes > 0 || squadIds.includes(e.id)).map((e) => e.id);
   log('\nFetching match histories for ' + ids.length + ' players');
+  // Local fixture replays and the automated archive must remain independent
+  // of external forecasts. Never send team details to comparison providers.
+  const check = cfg.comparison.enabled && !process.env.FPL_API_BASE;
+  // Run these downloads alongside the model. Even a slow source must not
+  // push a pre-deadline forecast past the archive cut-off.
+  const comparison = check ? fetchForecastCheck(base) : null;
   const fetched = await fetchHistories(ids);
   const oddsRaw = await fetchOdds(cfg, base);
   const health = inspectData(base, fetched, ids);
@@ -2650,6 +2765,7 @@ async function run(overrides) {
   const forecast = snapshot(ctx, model.projected, Date.now());
   ctx.archive = await archive(archiveDir, season, base.boot.events, getJson, forecast);
   console.log(ctx.archive.status);
+  ctx.comparison = await comparison;
   return { model, html: renderHtml(model) };
 }
 
@@ -2674,6 +2790,7 @@ async function main() {
     const { model: m, html } = await run({
       teamId: arg || CONFIG.teamId,
       odds: archiveOnly ? { ...CONFIG.odds, enabled: false } : CONFIG.odds,
+      comparison: archiveOnly ? { enabled: false } : CONFIG.comparison,
     });
     if (archiveOnly) return;
     if (!m) return;

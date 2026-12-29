@@ -95,7 +95,7 @@ const binary = (chance, value) => value === 0 ? new Map([[0,1]]) :
 
 // Bonus is concentrated in good performances. Weight outcomes using their
 // non-appearance points, including keeper saves. Scale to the player's
-// observed average, redistributing any excess beyond the 3-point maximum.
+// fixture projection, redistributing any excess beyond the 3-point maximum.
 function addBonus(scores, mean) {
   if (mean<=0) return scores;
   const events = [...scores].map(([points,mass])=>({
@@ -155,7 +155,8 @@ function fixtureDistribution(r, pos, sc, look, parts, availability) {
     if (keeper) scores=convolve(scores,poisson(r.saves90*time*look.pressureFactor, n=>Math.floor(n/3)*sc.saves));
     if (full) {
       scores=convolve(scores,binary(r.dcRate,sc.defensive_contribution[pos]));
-      scores=addBonus(scores,r.bonus60);
+      // The full-appearance branch already accounts for the chance of 60+ minutes.
+      scores=addBonus(scores,parts.bonus / r.p60);
     }
     const app = full ? sc.long_play : sc.short_play;
     for (const [s,p] of convolve(scores,cards)) add(result,s+app,p*prob);

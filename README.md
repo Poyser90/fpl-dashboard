@@ -5,13 +5,15 @@ public FPL data for team 5798790 and writes `dashboard.html`.
 
 ## Run it
 
-Keep all the JavaScript files beside `run.bat`, including `outlook.js`, `decision-ui.js` and `chip-timing.js`. Then either:
+Keep all the JavaScript files beside `run.bat`, including `forecast-check.js` and `forecast-panel.js`. Then either:
 
 - double-click `run.bat` (builds the page and opens it), or
 - in a terminal in that folder: `node fpl.js`, then open `dashboard.html`.
 
-It takes 10-30 seconds: it downloads the match history of every player who has played
-this season (about 450). Run it after a gameweek has finished and before the next
+It usually takes 10–30 seconds to download match histories for roughly 450 players.
+The optional forecast check can take up to 50 seconds in parallel. The dashboard
+saves its own forecast before waiting for the check to finish.
+Run it after a gameweek has finished and before the next
 deadline. Another team: `node fpl.js 1234567`.
 
 If it says FPL returned HTTP 503, the game is updating (usual around deadlines). Try later.
@@ -77,14 +79,23 @@ using FPL's own points values (read from the API, so a rule change is picked up)
 | Clean sheet / goals conceded | from his team's expected goals against in that fixture |
 | Saves (keepers) | his saves per 90, scaled by how strong the opponent's attack is |
 | Defensive contributions | how often he reaches the 10 (DEF) or 12 (MID/FWD) action threshold in a full game |
-| Bonus, cards | how often he has earned them |
+| Bonus | a blend of his own bonus history and the bonus expected for his position in this fixture |
+| Cards | his yellow-card rate per appearance |
 
 **Minutes and availability.** The minutes model learns how often apparent regulars
 miss 60 minutes. At each forecast distance, it compares past predictions with later
 results already available. Separate groups cover keepers and outfield players with
 80–99% and 100% estimates. A 30-observation prior limits the influence of small samples.
 The model adjusts short appearances and expected minutes alongside the 60+ probability.
-The minutes column is conditional on fitness.
+The squad's 60+ percentage is conditional on fitness. The forecast comparison
+includes the chance of missing each fixture.
+
+After five consecutive starts of at least 60 minutes, an isolated substitute
+appearance of 1–59 minutes receives a quarter of its usual weight **once the
+player has started and played 60+ minutes again**. A new interruption ends
+this adjustment. Short starts, repeated benchings and uncertain starting
+records keep their usual weight. This affects minutes only. The model cannot
+infer the medical reason for an earlier substitution.
 
 The published FPL flag applies to the first fixture. For later fixtures, including
 the second leg of a double, the model reads dated bans, ineligibility and expected
@@ -106,6 +117,14 @@ team news.
 **Team strength** comes from expected goals for and against in every match this season,
 half-blended with real goals, and pulled towards average while few games are played.
 FPL's own team-strength numbers are empty this season, so they are not used.
+
+**Bonus** gives equal weight to the player's own layered rate and a fixture
+estimate. For each position, earlier 60+ appearances are grouped by goal,
+assist without a goal, or neither. Defenders without attacking returns and
+keepers are split by clean sheet. Sparse groups are pulled towards the
+position average. The fixture estimate weights these groups by this match's
+goal, assist and clean-sheet probabilities, including available odds. The same
+expected bonus feeds player rankings and captain score distributions.
 
 ### Captain selection
 
@@ -165,6 +184,51 @@ when doubles are expected. Bench Boost requires 16 points from four fit reserves
 Free Hit requires 10 extra points. Wildcard requires 18 weighted points and a future
 advantage of 4.5 points per week. Squad searches use shortlists and iterative swaps,
 so a better squad can exist. Unknown future transfers and price changes are excluded.
+
+### Free Hit budget and bench
+
+The search prioritises XI and captain points, subject to an affordable legal
+bench. It then chooses all four reserves together for that XI. First it
+maximises the number of outfield substitutes who pass the usual buying checks
+and have a positive projection. It then maximises their combined projected
+points plus 5% of the reserve keeper's points, breaking ties on money left.
+This can leave a non-playing keeper. The preview flags limited keeper cover.
+It also shows **bank + actual sales at estimated selling prices − new purchases**.
+Retained players cost nothing to keep. Check the figures against FPL if you
+made changes after the last deadline.
+
+### Independent forecast check
+
+Under **This week → Chip strategy**, open **Compare points and minutes**.
+The check uses the recommended chip or the chip being previewed. It compares
+this gameweek alone with normal play, including captain multipliers and hits.
+Without a chip recommendation it checks this week's transfers against holding,
+or shows the projected total if the advice is to roll. It uses the original
+suggested line-ups before any planner edits.
+
+The check flags differences of at least 0.75 points or 15 expected minutes
+and highlights disagreements about whether a move gains points. A missing
+projection blocks the provider's gain only if the player's multiplier changes.
+Blanks score zero. For Free Hit and Wildcard, up to three other candidates
+appear if both sources rank them above a same-position starter, or one does
+and exceeds the model by at least 0.75 points. These are individual comparisons.
+Fitting them may require other transfers.
+
+Normal builds download two public league-wide feeds alongside the FPL histories.
+Neither receives your entry ID, team or odds key.
+
+- [FPL Wildcard](https://fplwildcard.com/projections/) supplies points and
+  minutes. A row must match the FPL ID, name, club, position and fixtures.
+- [Inside Fantasy](https://insidefantasy.com/projections) supplies points.
+  Its CSV has no IDs, so duplicate or ambiguous names are skipped.
+
+Both feeds must cover the upcoming gameweek. The build checks HTTP dates
+against a 48-hour window when available and requires a date for the CSV.
+Only a supplied Last-Modified time is displayed. Delivery time alone cannot
+establish when a projection was made. Each feed can fail independently.
+These figures never affect optimisation, historical replay or saved forecasts.
+Set `comparison.enabled` to `false` to skip both downloads. They are also
+skipped by `--archive-only` and when `FPL_API_BASE` is set.
 
 ## The page
 
@@ -307,6 +371,12 @@ This sample informed development. The replay is retrospective and windows overla
 The prospective forecast record is the better way to judge new settings over time.
 The page also reports how often 10+ and 15+ scores occurred against estimates.
 
+The v3 replay covered 2,583 regular-starter performances in 2026/27 GW4–17.
+On this same sample without historical odds or injury flags, mean absolute
+error was 2.342 for v2 and 2.341 for v3. Actual points for the weekly top 20
+averaged 4.69 and 4.73 respectively. The difference is small. This check
+does not establish that v3 will outperform v2 in future weeks.
+
 ## What to distrust
 
 - It knows nothing about team news, tactics, penalty takers changing or a new manager
@@ -330,9 +400,13 @@ Edit the `CONFIG` block at the top of `fpl.js`, save, then run again. The replay
 | `minutes.enabled` | use rolling corrections to high starting estimates |
 | `minutes.prior` | observations of zero error added per role and lead time |
 | `minutes.returnChance` | minimum availability for the first week after a dated injury return |
+| `minutes.cameoWeight` | weight for one isolated short substitute appearance after a confirmed return (1 disables the adjustment) |
+| `comparison.enabled` | fetch independent current-gameweek forecasts for the chip panel |
+| `comparison.pointsGap` / `comparison.minutesGap` | minimum absolute difference for a points or minutes warning |
 | `closeHours` | length of the separate pre-deadline forecast window in hours |
 | `form.decay` | lower reacts faster to recent form; 1 treats every match the same |
 | `form.seasonWeight` | higher trusts his whole season over his last few games |
+| `form.bonusFixtureWeight` | share of bonus based on likely outcomes in the fixture (0 uses only personal form) |
 | `form.lastSeasonWeight` | higher trusts last season more |
 | `form.averageWeight` | for players new to the league: how strongly they start at the position average |
 | `form.useLastSeason` | `false` ignores last season entirely |

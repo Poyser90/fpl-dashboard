@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CONFIG, project, bestEleven, squadValue, fastSquadValue, pointsXI, transferTiming,
-  fixturePoints, backtest } = require('../fpl');
+  playerRates, fixturePoints, backtest } = require('../fpl');
 const { createPlanner } = require('../planner');
 const { compareChipDates } = require('../chip-timing');
 const { minutesModel, returnDate, fixtureAvailability, convolve, fixtureDistribution,
@@ -78,6 +78,36 @@ function game(round) {
   return { round,fixture:round,was_home:true,minutes:90,saves:0,bonus:1,total_points:6,
     yellow_cards:0,defensive_contribution:0,expected_goals:.45,expected_assists:.2 };
 }
+const start = round => ({...game(round), starts:1});
+const cameo = round => ({...game(round), starts:0, minutes:28});
+const minutesFor = (rows, beforeRound=18, cameoWeight=CONFIG.minutes.cameoWeight) =>
+  playerRates({element_type:3},rows,[],'',rates,
+    {...CONFIG,minutes:{...CONFIG.minutes,cameoWeight}},beforeRound);
+
+test('a confirmed return after one cameo restores minutes without reweighting performance',()=>{
+  const games=[...[1,2,3,4,5].map(start),cameo(6),start(7)];
+  const normal=minutesFor(games,8,1), adjusted=minutesFor(games,8);
+  assert.equal(adjusted.cameoRound,6);
+  assert.ok(adjusted.p60>normal.p60 && adjusted.pShort<normal.pShort);
+  assert.ok(adjusted.mins90>normal.mins90);
+  near(adjusted.pPlay,1);
+  for(const key of ['xg90','xa90','bonus60','yellowRate','dcRate']) near(adjusted[key],normal[key]);
+  assert.deepEqual(minutesFor(games,7),minutesFor(games,7,1)); // return not yet known
+  assert.equal(minutesFor(games.concat(start(8),cameo(9))).cameoRound,null);
+});
+
+test('short starts, uncertain roles, absences and repeated rotation keep full weight',()=>{
+  const regular=[1,2,3,4,5].map(start);
+  for (const rows of [
+    [...regular,cameo(6)], [...regular.slice(1),cameo(6),start(7)],
+    [...regular,game(6),cameo(7),start(8)], [...regular,cameo(6),cameo(7),start(8)],
+    [...regular,{...cameo(6),starts:1},start(7)], [...regular,{...cameo(6),minutes:0},start(7)],
+    [...regular,cameo(6),{...start(7),minutes:59}],
+  ]) {
+    assert.deepEqual(minutesFor(rows),minutesFor(rows,18,1));
+  }
+});
+
 test('historical replay cannot learn from current or future outcomes within a round',()=>{
   const fixtures=Array.from({length:8},(_,i)=>({id:i+1,event:i+1,finished:true,team_h:1,team_a:2,team_h_score:1,team_a_score:0}));
   const histories={1:fixtures.map(f=>game(f.event)),2:fixtures.map(f=>game(f.event))};

@@ -132,3 +132,56 @@ test('FT replay caps rolls and excludes chip weeks from prices and transfers', (
   assert.equal(sellPrice({id:1,now_cost:59},[{event:9,element_in:1,element_in_cost:58},
     {event:3,element_in:1,element_in_cost:50}],new Set([9])).sell,54);
 });
+
+function draftSetup() {
+  const engine = setup({gw:18, generated:200, bank:10});
+  const { D } = engine;
+  const ids = D.squadIds.map(id => id===3 ? 16 : id);
+  D.chips = { fhIds: ids, wcIds: ids };
+  return engine;
+}
+
+test('a saved chip squad is compared by all 15 IDs, independently of pitch order', () => {
+  const { D, differsFromDraft, empty, replay, loadDraft } = draftSetup();
+  const old = empty();
+  old[0] = {chip:'freehit', groups:[[[3,18]]]};
+  old[1].groups = [[[15,17]]];
+  const state = replay(old).weeks[0];
+  assert.ok(differsFromDraft(state));
+  const latest = replay(loadDraft(old, 'freehit'));
+  assert.deepEqual(latest.errors, []);
+  assert.deepEqual(latest.plan[1], old[1]);
+  assert.deepEqual(old[0].groups, [[[3,18]]]);
+  assert.equal(differsFromDraft(latest.weeks[0]), false);
+  assert.equal(differsFromDraft({chip:'freehit',ids:D.chips.fhIds.slice().reverse()}),false);
+  assert.equal(differsFromDraft({chip:'none',ids:D.squadIds}),false);
+  D.chips.fhIds = null;
+  assert.equal(differsFromDraft(state),false);
+  assert.equal(loadDraft(old, 'freehit'), null);
+});
+
+test('only linked, unedited previews follow a newer build in the same gameweek', () => {
+  const { empty, updatedPreview } = draftSetup();
+  for (const chip of ['freehit','wildcard']) {
+    const plan = empty();
+    plan[0] = {chip, groups:[[[3,18]]]};
+    const saved = {plan, followDraft:chip, gw:18, generated:100};
+    const next = updatedPreview(saved);
+    assert.deepEqual(next.errors, []);
+    assert.deepEqual(next.plan[0].groups, [[[3,16]]]);
+    assert.deepEqual(plan[0].groups, [[[3,18]]]);
+    for (const override of [{gw:17}, {generated:200}, {generated:300}, {plan:next.plan},
+      {followDraft:null}, {followDraft:undefined}, {followDraft:'none'}])
+      assert.equal(updatedPreview({...saved,...override}), null);
+  }
+});
+
+test('a refreshed Wildcard cannot silently invalidate a later transfer', () => {
+  const { empty, replay, updatedPreview, loadDraft } = draftSetup();
+  const plan = empty();
+  plan[0] = {chip:'wildcard', groups:[[[3,18]]]};
+  plan[1].groups = [[[18,3]]];
+  assert.deepEqual(replay(plan).errors, []);
+  assert.match(replay(loadDraft(plan,'wildcard')).errors[0],/no longer/);
+  assert.equal(updatedPreview({plan, gw:18, generated:100, followDraft:'wildcard'}),null);
+});

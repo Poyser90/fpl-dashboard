@@ -243,8 +243,14 @@ Four tabs
   "Compare a transfer") to update the starting eleven, bench, armband and bank right in
   the browser without re-running the script. Both are remembered in your browser for the
   next deadline. **Undo** restores the previous plan and **Reset GW** clears the first week.
-  A recommended pair is applied together. A Free Hit or Wildcard button loads its suggested
-  squad in place of this week's moves. Selecting the chip in Planner keeps your own moves.
+  A recommended pair is applied together. A Free Hit or Wildcard button loads its latest
+  squad in place of this week's moves, even if the chip is already selected. Selecting
+  the chip in Planner keeps your own moves.
+  An untouched preview follows new builds in the same gameweek when the whole plan
+  remains legal. Undo restores the previous valid squad. Manual edits and older saves
+  without a record of their origin stay separate. If the pitch differs from the
+  current model draft, **Load latest Free Hit draft** or **Load latest Wildcard draft**
+  replaces just this week's moves. The figures in Chip strategy describe the model draft.
 - **Planner** compares holding, buying now, rolling then buying next week and your
   own sequence over three, four or five weeks (fewer near GW38). The first three
   scenarios use no chips. Pick an outgoing and incoming player, then use **Compare

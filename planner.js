@@ -86,8 +86,12 @@ function createPlanner(D, bestEleven) {
     return { plan, weeks, errors };
   }
 
+  function draftIds(chip) {
+    return chip === 'freehit' ? D.chips?.fhIds : chip === 'wildcard' ? D.chips?.wcIds : null;
+  }
+
   function template(chip) {
-    const ids = chip === 'freehit' ? D.chips.fhIds : D.chips.wcIds;
+    const ids = draftIds(chip);
     if (!ids) return [];
     const ins = ids.filter(id => !D.squadIds.includes(id));
     const pairs = D.squadIds.filter(id => !ids.includes(id)).map(out => {
@@ -95,6 +99,29 @@ function createPlanner(D, bestEleven) {
       return [out, ins.splice(index, 1)[0]];
     });
     return pairs.length ? [pairs] : [];
+  }
+
+  // The pitch uses all 15, including reserves. A change in their display order
+  // alone is harmless. A new draft must still work with every later transfer.
+  function differsFromDraft(state) {
+    const ids = draftIds(state.chip);
+    return !!ids && ids.some(id => !state.ids.includes(id));
+  }
+
+  function loadDraft(plan, chip) {
+    if (!draftIds(chip)) return null;
+    return [{ chip, groups: template(chip) }, ...plan.slice(1)];
+  }
+
+  // Only a preview explicitly linked to the model follows a later build.
+  // Older saves have no such marker and could be deliberate custom squads.
+  function updatedPreview(saved) {
+    if (saved?.gw !== D.gw || !(saved.generated < D.generated) ||
+        !saved.followDraft || saved.followDraft !== saved.plan?.[0]?.chip) return null;
+    const plan = loadDraft(saved.plan, saved.followDraft);
+    if (!plan || JSON.stringify(plan[0]) === JSON.stringify(saved.plan[0])) return null;
+    const next = replay(plan);
+    return next.errors.length ? null : next;
   }
 
   function compare(plan, length, move) {
@@ -114,7 +141,7 @@ function createPlanner(D, bestEleven) {
     scenarios.push(scenario('Your plan', plan));
     return scenarios;
   }
-  return { empty, replay, template, compare };
+  return { empty, replay, template, compare, draftIds, differsFromDraft, loadDraft, updatedPreview };
 }
 
 module.exports = { createPlanner };

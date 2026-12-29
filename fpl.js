@@ -2184,7 +2184,7 @@ function wildcardPane(m) {
     '<p class="small"><b>Out (' + wc.outs.length + '):</b> ' + chipListNames(wc.outs, 15) + ' · <b>In (' + wc.ins.length + '):</b> ' + chipListNames(wc.ins, 15) + '.</p>' +
     '<div class="scroll"><table class="mini" style="min-width:420px"><tr><th>Gameweek</th><th class="num">Normal</th><th class="num">Wildcard</th><th class="num">Gain</th></tr>' + weekRows + '</table></div>' +
     '<details><summary>Wildcard 15-man squad &amp; ' + ctx.weeks.length + '-GW fixtures</summary><div class="grid scroll"><table><thead><tr><th>Player</th>' + gwHeads + '<th class="num">Next</th><th class="num">' + ctx.weeks.length + ' GW</th></tr></thead><tbody>' + wcGridRows + '</tbody></table></div></details>' +
-    '<p class="small" style="color:#4A5878">Built over the full ' + ctx.weeks.length + '-GW weighted horizon with bench quality counted (' + ctx.cfg.bench.outfieldWeight + ' outfield, ' + ctx.cfg.bench.keeperWeight + ' GK). The pitch and armband below now show the Wildcard team.</p></div>';
+    '<p class="small" style="color:#4A5878">Built over the full ' + ctx.weeks.length + '-GW weighted horizon with bench quality counted (' + ctx.cfg.bench.outfieldWeight + ' outfield, ' + ctx.cfg.bench.keeperWeight + ' GK).</p></div>';
 }
 
 function chipsBox(m) {
@@ -2224,7 +2224,8 @@ function chipsBox(m) {
     reviews +
     decisions.timingPanel(m,signed,esc) +
     '<div class="chip-pills" role="group" aria-label="Preview a chip">' + pills + '</div>' +
-    '<p class="small">Advice uses your original squad. The captain and pitch follow the selected chip. Free Hit and Wildcard replace this week’s moves. Undo restores them.</p><div id="chip-detail">' + panes + '</div></section>';
+    '<p class="small">Chip figures use the model’s drafts. The pitch follows your plan. Free Hit and Wildcard load the latest draft and replace this week’s moves. Undo restores them.</p>' +
+    '<div class="draft-difference" hidden></div><div id="chip-detail">' + panes + '</div></section>';
 }
 
 // ---- fixtures tab ----
@@ -2335,7 +2336,19 @@ const COMPARE_SCRIPT = `
     document.getElementById('pitch-box').innerHTML = line('FWD') + line('MID') + line('DEF') + line('GKP') + '<div class="' + benchCls + '"><span class="lbl">' + benchLbl + '</span>' + benchHtml + '</div>';
   }
 
-  function syncChipUI() {
+  function syncChipUI(state) {
+    const different = engine.differsFromDraft(state);
+    document.querySelectorAll('.draft-difference').forEach(function (box) {
+      box.hidden = !different;
+      if (!different) return;
+      const name = D.chipNames[activeChip];
+      box.innerHTML = '<span>Your ' + esc(name) + ' squad differs from the latest model draft. ' +
+        'Your pitch projects <b>' + r1(state.net) + ' pts</b> with ' + money(state.bank) + ' left.</span>' +
+        '<button type="button" class="btn dark">Load latest ' + esc(name) + ' draft</button>';
+      box.querySelector('button').onclick = function () { planner.selectChip(activeChip); };
+    });
+    document.getElementById('sheet-note').textContent = different ? 'Your saved squad · GW' + D.gw :
+      engine.draftIds(activeChip) ? 'Model draft · GW' + D.gw : 'Projected points next gameweek';
     const review = activeChip === 'none' ? D.chips.recommended || 'none' : activeChip;
     document.querySelectorAll('[data-review]').forEach(panel => { panel.hidden = panel.dataset.review !== review; });
     document.querySelectorAll('[data-chip]').forEach(function (btn) {
@@ -2390,7 +2403,7 @@ const COMPARE_SCRIPT = `
       btn.disabled = !state.ids.includes(+btn.dataset.out);
       btn.textContent = btn.disabled ? 'Sold' : 'Swap out';
     });
-    syncChipUI();
+    syncChipUI(state);
     var curKey = JSON.stringify(applied);
     document.querySelectorAll('[data-lock]').forEach(function (btn) {
       const chipSquad = activeChip==='freehit' || activeChip==='wildcard';
@@ -2606,6 +2619,8 @@ details{margin:6px 0 8px;font-size:14px}summary{cursor:pointer;font-weight:600;m
 .cp-tag{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;background:#C8102E;color:#FFF;padding:1px 5px}
 .chip-pane{border-top:2px solid #E2DCCB;padding-top:14px;display:flex;flex-direction:column;gap:10px}
 .chip-pane p{margin:0}
+.draft-difference:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:#FFF5D9;border-left:4px solid #D8A100;padding:12px 14px;font-size:14px}
+.draft-difference span{flex:1 1 280px}
 .chip-figs{display:flex;flex-wrap:wrap;gap:22px}.chip-figs div{display:flex;flex-direction:column}
 .chip-figs b{font-family:Anton,Impact,sans-serif;font-weight:400;font-size:30px;line-height:1.05}
 .chip-figs span{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#4A5878}
@@ -2678,7 +2693,8 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
     '<section class="row2">' + armband(m) +
     '<div class="xfer"><div class="views">' + viewButtons + VIEW_KEYS.map((k) => transferView(m, k)).join('') + '</div>' +
     '<label for="t-fix" class="btn dark" style="display:inline-flex;align-items:center;align-self:flex-start;font-size:14px;padding:0 16px">Compare on the fixture grid</label></div></section>' +
-    '<section style="display:flex;flex-direction:column;gap:14px"><div class="sect"><h2 id="sheet-head">Team sheet · ' + formation + '</h2><p>Projected points next gameweek</p></div>' +
+    '<section style="display:flex;flex-direction:column;gap:14px"><div class="sect"><h2 id="sheet-head">Team sheet · ' + formation + '</h2><p id="sheet-note">Projected points next gameweek</p></div>' +
+    '<div class="draft-difference" hidden></div>' +
     '<div class="pitch" id="pitch-box">' + line('FWD') + line('MID') + line('DEF') + line('GKP') + '<div class="benchrow-p"><span class="lbl">Bench</span>' + bench + '</div></div></section></div>' +
 
     // ---- Fixtures & targets

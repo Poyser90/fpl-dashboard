@@ -70,7 +70,7 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
   const horizon = el('horizon'), out = el('plan-out'), into = el('plan-in'), chip = el('plan-chip');
   const max = D.gws.length;
   let index = 0, length = max, undo = [], result, staged, reference = D.start && [D.start.out, D.start.inn];
-  let draft = engine.empty(), migrated = false, savedFingerprint;
+  let draft = engine.empty(), migrated = false, savedFingerprint, followDraft = null, refreshed;
   function fingerprint(plan) {
     const changes = plan.flatMap(w => w.groups.flat().map(([a,b]) => [a,b,byId[b]?.cost]));
     return JSON.stringify([D.bank, D.ft, D.pendingHit, D.squadIds.map(id => [id, byId[id].sell]), changes]);
@@ -85,6 +85,8 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
         if (shift > 0) notice('New gameweek. Future moves were checked against your latest squad.');
         else {
           savedFingerprint = saved.fingerprint;
+          followDraft = saved.followDraft || null;
+          refreshed = engine.updatedPreview(saved);
           if (Array.isArray(saved.undo)) undo = saved.undo;
           if (Number.isInteger(saved.length)) length = Math.min(max, Math.max(Math.min(3,max), saved.length));
           if (Array.isArray(saved.reference) && saved.reference.length === 2 && D.squadIds.includes(saved.reference[0]) && Number.isInteger(saved.reference[1]) && byId[saved.reference[1]]) reference = saved.reference;
@@ -96,6 +98,7 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
       const legacyChip = localStorage.getItem(oldChip) || 'none';
       draft[0].chip = legacyChip;
       draft[0].groups = ['freehit','wildcard'].includes(legacyChip) ? engine.template(legacyChip) : pairs.map(pair => [pair]);
+      if (engine.draftIds(legacyChip)) followDraft = legacyChip;
       // Legacy pairs may be a single jointly funded recommendation.
       if (pairs.length === 2 && draft[0].groups.length === 2 && engine.replay(draft).errors.length &&
           !engine.replay([{chip:legacyChip,groups:[pairs]}]).errors.length) draft[0].groups = [pairs];
@@ -105,13 +108,23 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
   result = engine.replay(draft);
   if (savedFingerprint && savedFingerprint !== fingerprint(result.plan))
     notice('Squad, prices or free transfers changed. Review the recalculated bank and hits.');
-  if (result.errors.length) notice('Removed invalid saved changes. ' + result.errors.join(' '));
+  if (refreshed) {
+    const canUndo = !result.errors.length;
+    if (canUndo) undo = [...undo, result.plan].slice(-30);
+    result = refreshed;
+    notice('Updated the ' + D.chipNames[followDraft] + ' preview to the latest model draft.' +
+      (canUndo ? ' Undo restores the previous squad.' : ' The previous squad was no longer valid.'));
+  } else if (result.errors.length) notice('Removed invalid saved changes. ' + result.errors.join(' '));
+  if (followDraft !== result.plan[0].chip || engine.differsFromDraft(result.weeks[0])) followDraft = null;
   function save() {
     try {
       let prior;
       try { prior = JSON.parse(localStorage.getItem(key)); } catch { /* replace malformed storage */ }
-      if (prior?.gw > D.gw) { notice('An updated dashboard exists. Changes here are temporary.'); return; }
-      localStorage.setItem(key, JSON.stringify({ gw: D.gw, fingerprint: fingerprint(result.plan), plan: result.plan, length, reference, undo }));
+      if (prior?.gw > D.gw || (prior?.gw === D.gw && prior.generated > D.generated)) {
+        notice('An updated dashboard exists. Changes here are temporary.'); return;
+      }
+      localStorage.setItem(key, JSON.stringify({ gw: D.gw, generated: D.generated, followDraft,
+        fingerprint: fingerprint(result.plan), plan: result.plan, length, reference, undo }));
       if (migrated) {
         localStorage.removeItem(oldKey);
         localStorage.removeItem(oldChip);
@@ -119,7 +132,7 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
       }
     } catch { notice('Browser storage unavailable. Changes last only on this page.'); }
   }
-  function commit(plan, remember = true) {
+  function commit(plan, remember = true, linkDraft = false) {
     const next = engine.replay(plan);
     if (next.errors.length) {
       notice(next.errors.join(' ') + ' Plan unchanged.');
@@ -131,6 +144,10 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
       undo.push(result.plan);
       undo = undo.slice(-30);
     }
+    // Editing later weeks leaves this week's live preview linked. A manual
+    // swap or Undo in week one must survive the next dashboard refresh.
+    if (linkDraft) followDraft = next.plan[0].chip;
+    else if (JSON.stringify(next.plan[0]) !== JSON.stringify(result.plan[0])) followDraft = null;
     result = next;
     notice('');
     save();
@@ -261,7 +278,7 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
     D.suggestedPlan.forEach((w,i)=>{plan[i]=w;});
     index=0;
     horizon.value=length=max;
-    if (commit(plan)) {
+    if (commit(plan, true, !!engine.draftIds(plan[0].chip))) {
       el('t-plan').checked=true;
       el('scenarios').scrollIntoView({block:'start'});
     }
@@ -285,10 +302,11 @@ function plannerUI(D, engine, byId, refresh, esc, money, r1) {
     append: pair => commit(add(0,pair)),
     replace: pairs => commit(edit(0,w => { w.groups = [pairs]; })),
     selectChip(value) {
+      const latest = engine.loadDraft(result.plan, value);
+      if (latest) return commit(latest, true, true);
       commit(edit(0,w => {
         if (value === w.chip) return;
-        if (['freehit','wildcard'].includes(value)) w.groups = engine.template(value);
-        else if (['freehit','wildcard'].includes(w.chip)) w.groups = [];
+        if (['freehit','wildcard'].includes(w.chip)) w.groups = [];
         w.chip = value;
       }));
     },

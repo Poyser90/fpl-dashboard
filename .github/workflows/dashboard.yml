@@ -83,12 +83,9 @@ jobs:
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}   # the hidden setting; never shown in logs
         run: |
-          node fpl.js
-          if [[ ! -f dashboard.html ]]; then exit 0; fi
+          node fpl.js --pages
+          if [[ ! -f site/index.html ]]; then exit 0; fi
           echo "publish=yes" >> "$GITHUB_OUTPUT"
-          mkdir site
-          cp dashboard.html site/index.html
-          cp apple-touch-icon.png site/   # the home-screen icon
 
       - name: Keep all forecasts and settled results together
         if: steps.due.outputs.build == 'yes' && hashFiles('forecasts/**/*.json') != ''

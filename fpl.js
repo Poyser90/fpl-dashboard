@@ -2238,6 +2238,11 @@ function gridRow(m, p, kind) {
   return '<tr><td class="who"><b>' + esc(p.name) + '</b> <small>' + p.pos + ' · ' + p.club + price + '</small> <span class="role">' + role + '</span></td>' +
     gridCells(p) + '<td class="num strong">' + r1(p.xNext) + '</td><td class="num">' + r1(p.xHorizon) + '</td><td>' + button + '</td></tr>';
 }
+// The page and the small Pages update check must identify the same build.
+function dashboardBuild(m) {
+  return { teamId: m.ctx.entry.id, season: m.ctx.season, gw: m.ctx.next.id, generated: m.generated.getTime() };
+}
+
 // Everything the comparison and transfer lock-in need, for your squad and every regular starter who could be bought.
 function compareData(m) {
   const ctx = m.ctx, c = m.chips;
@@ -2263,14 +2268,14 @@ function compareData(m) {
   const players = m.projected.map(p => pack(p, ctx.squadIds.includes(p.id)));
   const best = m.views.ALL.one;   // the best single move: affordable on its own
   return {
-    teamId: ctx.entry.id, gw: ctx.next.id, captainSettings: ctx.cfg.captain,
+    ...dashboardBuild(m), captainSettings: ctx.cfg.captain,
     suggestedPlan: c.timing.selected.plan.slice(0,5),
     bank: ctx.bank, teamLimit: ctx.teamLimit, gws: ctx.planWeeks.slice(0,5).map(w => w.gw),
     ft: ctx.freeTransfers, cap: ctx.cap, banked: ctx.banked, pendingHit: ctx.pendingHit,
     hitCost: ctx.cfg.transfers.hitCost, pending: ctx.pendingCount, maxMoves: ctx.maxMoves,
     chipOptions: ctx.chipOptions, chipNames: CHIP_NAMES, previousChip: ctx.previousChip, revert: ctx.revert,
-    generated: m.generated.getTime(), deadline: ctx.next.deadline_time, staleHours: ctx.cfg.staleHours,
-    oddsTime: ctx.oddsTime, oddsHours: ctx.cfg.odds.cacheHours, season: ctx.season,
+    deadline: ctx.next.deadline_time, staleHours: ctx.cfg.staleHours,
+    oddsTime: ctx.oddsTime, oddsHours: ctx.cfg.odds.cacheHours,
     squadIds: m.squad.map((p) => p.id),
     players,
     start: best ? { out: best.moves[0].out.id, inn: best.moves[0].inn.id } : null,
@@ -2285,12 +2290,55 @@ function compareData(m) {
     },
   };
 }
+// Embedded in the dashboard. A check never reloads the page or touches a plan.
+function setupUpdates(current) {
+  if (location.protocol !== 'https:' && location.protocol !== 'http:') return;
+  const button = document.getElementById('check-updates');
+  const status = document.getElementById('update-status');
+  const load = document.getElementById('load-update');
+  button.hidden = false;
+  button.onclick = async () => {
+    button.disabled = true;
+    load.hidden = true;
+    status.textContent = 'Checking for updates…';
+    try {
+      const url = new URL('build.json', location.href);
+      url.searchParams.set('check', Date.now());
+      const response = await fetch(url, { cache: 'no-store', mode: 'same-origin', signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw Error();
+      const next = await response.json();
+      if (next.teamId !== current.teamId || !Number.isInteger(next.season) ||
+          !Number.isInteger(next.gw) || next.gw < 1 || next.gw > 38 ||
+          !Number.isSafeInteger(next.generated) || next.generated <= 0) throw Error();
+      if (next.generated < current.generated || next.season < current.season ||
+          (next.season === current.season && next.gw < current.gw)) {
+        status.textContent = 'The server returned an older dashboard. Try again shortly.';
+      } else if (next.generated === current.generated) {
+        status.textContent = 'You’re viewing the latest published dashboard.';
+      } else {
+        const page = new URL(location.href);
+        page.searchParams.set('build', next.generated);
+        // A previous load may have reached a cache before the new HTML arrived.
+        if (page.href === location.href) page.searchParams.set('retry', Date.now());
+        load.href = page.href;
+        load.hidden = false;
+        status.textContent = 'GW' + next.gw + ' update available.';
+      }
+    } catch {
+      status.textContent = 'Couldn’t check for updates. Try again shortly.';
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+
 // Plain JavaScript for the comparison panel, chip previews, and locking in transfers in the browser.
 // Locking in a transfer or previewing a chip updates the starting eleven, bench, armband and bank
 // right on the page without needing to re-run the script or spend odds credits.
 const COMPARE_SCRIPT = `
 (function () {
   var D = JSON.parse(document.getElementById('fpl-data').textContent);
+  (${setupUpdates})(D);
   var byId = {}; D.players.forEach(function (p) { byId[p.id] = p; });
   var outSel = document.getElementById('cmp-out'), inSel = document.getElementById('cmp-in');
   var lockCmpBtn = document.getElementById('cmp-lock');
@@ -2543,6 +2591,13 @@ header{background:#0B1F4D;color:#F4F1EA;padding-top:26px}
 h1{margin:4px 0 0;font-size:68px;line-height:.95}
 .gw{margin:0;font-size:96px;line-height:.85;color:#F2C230;text-align:right}
 .dl{margin:4px 0 0;font-size:14px;color:#D5DCEB;text-align:right}
+.gameweek{display:flex;flex-direction:row-reverse;align-items:center;gap:24px}
+header .btn{border-color:#8796B6;color:#F4F1EA;font-size:13px}
+header .btn:hover,header .btn:focus-visible{border-color:#F2C230;color:#F2C230}
+#check-updates svg{vertical-align:middle;margin-right:6px;color:#F2C230}
+.updates{display:flex;align-items:center;justify-content:flex-end;gap:12px;font-size:14px}
+#update-status:not(:empty){margin-top:10px}
+#load-update:not([hidden]){display:inline-flex;align-items:center;flex-shrink:0;min-height:44px;margin-top:10px;padding:0 14px;background:#F2C230;color:#0B1F4D;font-weight:700;text-decoration:none}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:2px solid #F2C230;margin-top:20px}
 .stats div{padding:12px 0;display:flex;flex-direction:column}
 .stats span{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:#D5DCEB}
@@ -2652,6 +2707,12 @@ th:first-child{position:sticky;left:0;z-index:1;background:#FFF}.who small{color
 .mini{min-width:900px}.mini td,.mini th{padding:4px 6px}
 .honest{background:#FFF;border:2px solid #0B1F4D;padding:16px 20px}.honest p{margin:0 0 8px}.honest p:last-child{margin:0}
 ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;color:#4A5878;border-top:1px solid #D9D2BF;padding-top:14px}
+@media (max-width:920px){
+  .gameweek{flex-direction:row;justify-content:space-between;gap:8px;width:100%}
+  #check-updates{flex-shrink:0}
+  .updates{justify-content:flex-start}
+}
+@media (max-width:350px){#check-updates svg{display:none}}
 @media (max-width:640px){
   .wrap{padding:0 14px}h1{font-size:44px}.gw{font-size:60px}
   .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -2678,7 +2739,9 @@ ul.how{margin:6px 0;padding-left:20px}footer{font-size:13px;line-height:1.6;colo
     '<input type="radio" name="tab" id="t-week" class="tabs-in" checked><input type="radio" name="tab" id="t-plan" class="tabs-in"><input type="radio" name="tab" id="t-fix" class="tabs-in"><input type="radio" name="tab" id="t-how" class="tabs-in">' +
 
     '<header><div class="wrap"><div class="top"><div><p class="kick">Matchday notes · Model v' + esc(cfg.modelVersion) + ' · Team ' + e.id + '</p><h1 class="disp">' + esc(e.name) + '</h1></div>' +
-    '<div><p class="gw disp">GW' + ctx.next.id + '</p><p class="dl">Deadline ' + when(ctx.next.deadline_time) + '</p></div></div>' +
+    '<div class="gameweek"><div><p class="gw disp">GW' + ctx.next.id + '</p><p class="dl">Deadline ' + when(ctx.next.deadline_time) + '</p></div>' +
+    '<button type="button" class="btn" id="check-updates" hidden><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3v6h-6M21 9a9 9 0 1 0 0 6"/></svg>Check for updates</button></div></div>' +
+    '<div class="updates"><span id="update-status" role="status"></span><a id="load-update" hidden>Load update</a></div>' +
     '<div class="stats"><div><span>Bank</span><b id="hdr-bank">' + money(ctx.bank) + '</b></div><div><span>Free transfers left</span><b id="hdr-ft">' + ctx.freeTransfers + '</b><small id="hdr-note">' + ftNote + '</small></div>' +
     '<div><span>Points</span><b>' + e.summary_overall_points + '</b></div><div><span>Rank</span><b>' + Number(e.summary_overall_rank).toLocaleString('en-GB') + '</b></div></div>' +
     '<nav class="tabs" aria-label="Sections"><label for="t-week">This week</label><label for="t-plan">Planner</label><label for="t-fix">Fixtures &amp; targets</label><label for="t-how">How it works</label></nav></div></header>' +
@@ -2810,7 +2873,14 @@ async function main() {
     });
     if (archiveOnly) return;
     if (!m) return;
-    const file = path.join(__dirname, 'dashboard.html');
+    const pages = process.argv.includes('--pages');
+    const file = path.join(__dirname, pages ? 'site/index.html' : 'dashboard.html');
+    if (pages) {
+      const site = path.dirname(file);
+      fs.mkdirSync(site, { recursive: true });
+      fs.writeFileSync(path.join(site, 'build.json'), JSON.stringify(dashboardBuild(m)));
+      fs.copyFileSync(path.join(__dirname, 'apple-touch-icon.png'), path.join(site, 'apple-touch-icon.png'));
+    }
     fs.writeFileSync(file, html);
     const c = m.ctx;
     console.log(c.entry.name + ' | Gameweek ' + c.next.id + ' | bank ' + money(c.bank) + ' | free transfers ' + c.freeTransfers);
@@ -2832,6 +2902,7 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
 
 // For testing only: lets a test script load these functions.
 if (typeof module !== 'undefined') module.exports = {
+  dashboardBuild, setupUpdates,
   CONFIG, transferTiming, analyse, bestEleven, project, fixturePoints, backtest, squadValue, pointsXI, compareData, captainCompare, fetchBase, fetchHistories, currentSquad, prepare, run, countFreeTransfers, sellPrice, earlierMatches, suspensionMask, playerRates,
   goalsFromMatchOdds, goalsFromScorerOdds, findPlayer, sameTeam, winEdge, chanceOver, captainScore,
   chipAvailability, buildFreeHitSquad, buildWildcardSquad, fastSquadValue, analyseChips, CHIP_KEYS, CHIP_NAMES,

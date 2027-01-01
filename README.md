@@ -27,6 +27,15 @@ so you don't need the laptop. Publishing and fetching paid odds are manual.
    → Run workflow (or the same on github.com).
 2. Wait about a minute, then open the page: `https://<your-username>.github.io/<repository>/`.
    In Safari, Share → Add to Home Screen gives you an app-style icon for it.
+3. If the dashboard is already open, tap **Check for updates** next to the gameweek.
+   When a newer build is available, tap **Load update** to open it. The check
+   leaves your current view and plan alone. It works even if the gameweek hasn't
+   changed. The footer shows when the open dashboard was generated.
+
+Checking reads a small `build.json` file published alongside the page. It uses
+no odds credits and never starts a workflow. If the check fails or GitHub is
+still deploying, try again shortly. The local `dashboard.html` doesn't show
+the button. Run `run.bat` to rebuild that copy.
 
 The odds key is kept in the repository's secrets as `ODDS_API_KEY`; it's never in the
 page or the code. The workflow saves `odds-cache.json` in GitHub Actions' private cache,
@@ -38,7 +47,8 @@ who has the link; it only shows what FPL already makes public about your team.
 Local builds keep `forecasts/`, `key.txt`, `odds-cache.json` and `dashboard.html` out of Git.
 The workflow restores its own cumulative `fpl-forecasts` artifact from the same branch
 and uploads it after each build. The artifact contains player IDs, predictions,
-input coverage and final scores. Only the report appears on Pages. Each upload
+input coverage and final scores. Pages serves the report, its icon and build
+details (team ID, season, gameweek and generation time). Each upload
 requests 90 days of retention. Download a copy before a long break or if repository
 retention is shorter. Local and Actions records are independent.
 
